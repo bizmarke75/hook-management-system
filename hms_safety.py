@@ -2,11 +2,45 @@
 
 from contextvars import ContextVar
 import json
+import logging
+import os
+import re
 import shutil
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from hms_manifest import ManifestStore
+from hms_manifest import ManifestStore, write_text_atomic
+
+logger = logging.getLogger(__name__)
+
+_WINDOWS_ILLEGAL_SLUG_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def validate_slug(slug: str) -> str:
+    """Validate an output slug against traversal and Windows filename hazards."""
+    if not isinstance(slug, str):
+        raise ValueError(f"Invalid output slug: {slug!r}")
+    cleaned = slug.strip()
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or cleaned != slug
+        or Path(cleaned).name != cleaned
+        or cleaned.endswith((".", " "))
+        or _WINDOWS_ILLEGAL_SLUG_RE.search(cleaned)
+        or cleaned.upper() in _WINDOWS_RESERVED_NAMES
+    ):
+        raise ValueError(f"Invalid output slug: {slug!r}")
+    return cleaned
 
 
 _DRY_RUN = ContextVar("hms_dry_run", default=False)
@@ -71,8 +105,7 @@ class RollbackStore(ManifestStore):
         renders_dir: str,
         output_dir: str | Path | None = None,
     ) -> str:
-        if not slug or Path(slug).name != slug or any(char in slug for char in ("/", "\\")):
-            raise ValueError(f"Invalid output slug: {slug!r}")
+        validate_slug(slug)
 
         run_id, run_dir = self.reserve_run_dir()
         try:
@@ -157,15 +190,17 @@ class RollbackStore(ManifestStore):
             source = renders_dir / item["new"]
             destination = renders_dir / item["original"]
             temporary = renders_dir / f"__hms_restore_{manifest['run_id']}_{index}.tmp"
-            expected_sources.append(source)
-            destinations.append(destination)
             if source.is_file() and temporary.exists():
                 raise RuntimeError(
                     f"Restore blocked. Both source and recovery temporary exist: {source}, {temporary}"
                 )
             if source.is_file():
+                expected_sources.append(source)
+                destinations.append(destination)
                 moves.append((source, destination, source, temporary))
             elif restoring and temporary.is_file():
+                expected_sources.append(source)
+                destinations.append(destination)
                 moves.append((temporary, destination, source, temporary))
             elif not (restoring and destination.is_file()):
                 missing.append(source)
@@ -273,15 +308,8 @@ class RollbackStore(ManifestStore):
                 staged_outputs.append((temp_output, output_path))
                 shutil.copy2(run_dir / "backups" / entry["name"], temp_output)
 
-            for entry in manifest["backed_up_outputs"]:
-                output_path = output_dir / entry["name"]
-                if entry["existed_before"]:
-                    temp_output = next(
-                        temp for temp, destination in staged_outputs if destination == output_path
-                    )
-                    temp_output.replace(output_path)
-                elif output_path.exists():
-                    output_path.unlink()
+            # Commit render clip renames before replacing or removing output_dir files
+            # so a locked media file never leaves output_dir partially modified.
             for current, destination, original_new_path, temporary in moves:
                 if current != temporary:
                     if temporary.exists():
@@ -291,13 +319,39 @@ class RollbackStore(ManifestStore):
             for temporary, original_new_path, destination in staged:
                 temporary.rename(destination)
                 completed.append((destination, original_new_path))
+
+            for entry in manifest["backed_up_outputs"]:
+                output_path = output_dir / entry["name"]
+                if entry["existed_before"]:
+                    temp_output = next(
+                        temp for temp, destination in staged_outputs if destination == output_path
+                    )
+                    os.replace(temp_output, output_path)
+                elif output_path.exists():
+                    output_path.unlink()
         except Exception:
             for current, original_new_path in reversed(completed):
-                if current.exists() and not original_new_path.exists():
-                    current.rename(original_new_path)
+                try:
+                    if current.exists() and not original_new_path.exists():
+                        current.rename(original_new_path)
+                except OSError as rollback_err:
+                    logger.warning(
+                        "Failed to revert restored clip %s -> %s: %s",
+                        current,
+                        original_new_path,
+                        rollback_err,
+                    )
             for temporary, original_new_path, _ in reversed(staged):
-                if temporary.exists() and not original_new_path.exists():
-                    temporary.rename(original_new_path)
+                try:
+                    if temporary.exists() and not original_new_path.exists():
+                        temporary.rename(original_new_path)
+                except OSError as rollback_err:
+                    logger.warning(
+                        "Failed to revert staged clip %s -> %s: %s",
+                        temporary,
+                        original_new_path,
+                        rollback_err,
+                    )
             for temp_output, _ in staged_outputs:
                 temp_output.unlink(missing_ok=True)
             raise
@@ -325,3 +379,74 @@ def restore_run(run_id: str, root_dir: Path | None = None) -> dict:
 
 def rollback_last_run(root_dir: Path | None = None) -> dict:
     return RollbackStore(root_dir).rollback_last_run()
+
+
+def run_selftest() -> bool:
+    """Run isolated self-tests for slug validation, rollback, and interrupted restore."""
+    try:
+        assert validate_slug("paper_dolls") == "paper_dolls"
+        for bad_slug in ("", ".", "..", "a/b", "a\\b", "bad:slug", "CON", "trailing."):
+            try:
+                validate_slug(bad_slug)
+                raise AssertionError(f"Expected bad slug {bad_slug!r} to fail")
+            except ValueError:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            renders = root / "renders"
+            output = root / "output"
+            renders.mkdir()
+            output.mkdir()
+
+            orig_output = output / "demo_hooktimestamp.txt"
+            write_text_atomic(orig_output, "0.000\n40.000\n40.000\n")
+            clip_a = renders / "shot1.mp4"
+            clip_b = renders / "shot2.mp4"
+            clip_a.write_bytes(b"clip_a")
+            clip_b.write_bytes(b"clip_b")
+
+            store = RollbackStore(root_dir=root)
+            run_id = store.begin_run("demo", str(root / "master.wav"), str(renders), output)
+            store.set_rename_map(
+                run_id,
+                [
+                    {"original": "take_a.mp4", "new": "shot1.mp4"},
+                    {"original": "take_b.mp4", "new": "shot2.mp4"},
+                ],
+                state="completed",
+            )
+            write_text_atomic(orig_output, "10.000\n50.000\n40.000\n")
+            store.finish_run(run_id, "completed", marker_count=5)
+
+            # Simulate an interrupted restore where clip_a was already restored to take_a.mp4.
+            clip_a.rename(renders / "take_a.mp4")
+            manifest = store._read_manifest(run_id)
+            manifest["status"] = "restoring"
+            store._save_manifest(manifest)
+
+            restored = store.restore_run(run_id)
+            assert restored["status"] == "restored"
+            assert (renders / "take_a.mp4").read_bytes() == b"clip_a"
+            assert (renders / "take_b.mp4").read_bytes() == b"clip_b"
+            assert orig_output.read_text(encoding="utf-8") == "0.000\n40.000\n40.000\n"
+
+        print("[SELFTEST] hms_safety: PASS")
+        return True
+    except Exception as exc:
+        logger.exception("hms_safety selftest failed: %s", exc)
+        print(f"[SELFTEST] hms_safety: FAIL ({exc})")
+        return False
+
+
+if __name__ == "__main__":
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description="HMS rollback and safety helpers")
+    parser.add_argument(
+        "--selftest", action="store_true", help="Run localized module self-tests"
+    )
+    parsed_args = parser.parse_args()
+    if parsed_args.selftest:
+        sys.exit(0 if run_selftest() else 1)

@@ -63,6 +63,7 @@ exe = EXE(
     strip=False,
     upx=True,
     console=True,  # Keeps console attached for live SafeLogRedirector stream
+    icon='337west_icon.ico',
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

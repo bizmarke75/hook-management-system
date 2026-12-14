@@ -8,13 +8,13 @@ Standard: modular-python-builder
 
 import argparse
 import fnmatch
+import logging
 import math
 import os
-import queue
 import re
 import sys
+import tempfile
 import threading
-import time
 import traceback
 import urllib.parse
 import uuid
@@ -24,7 +24,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from hms_metadata import probe_media
-from hms_manifest import ManifestStore
+from hms_manifest import ManifestStore, write_text_atomic
 from hms_safety import (
     LEGACY_MASTER_AUDIO_SUFFIX,
     MASTER_AUDIO_SUFFIX,
@@ -32,6 +32,7 @@ from hms_safety import (
     SUBTITLE_SUFFIX,
     is_dry_run,
     set_dry_run,
+    validate_slug,
 )
 from hms_v31_patcher import build_argument_parser, dispatch_cli
 
@@ -41,11 +42,14 @@ import soundfile as sf
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 
+logger = logging.getLogger(__name__)
+
 MAX_ANALYSIS_FILE_MB = 512
 DEFAULT_TARGET_BPM = 170.0
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 SUPPORTED_RENDER_EXTENSIONS = VIDEO_EXTENSIONS | IMAGE_EXTENSIONS
+UNSUPPORTED_SOUNDFILE_EXTENSIONS = {".m4a", ".aac", ".mp4", ".wma"}
 
 
 # ==============================================================================
@@ -73,15 +77,61 @@ def _validate_duration(duration_value: float) -> float:
 
 
 def _validate_audio_analysis_size(audio_file: Path) -> None:
-    if not audio_file.exists():
+    if not audio_file.is_file():
         raise FileNotFoundError(f"Source audio file not found: {audio_file}")
+    if audio_file.suffix.lower() in UNSUPPORTED_SOUNDFILE_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported audio format '{audio_file.suffix}' for 24-bit SoundFile trimming. "
+            "Convert the master audio to WAV, FLAC, MP3, or OGG first."
+        )
 
-    file_size_mb = audio_file.stat().st_size / (1024 * 1024)
+    file_size_bytes = audio_file.stat().st_size
+    if file_size_bytes <= 0:
+        raise ValueError(f"Source audio file is empty (0 bytes): {audio_file}")
+    file_size_mb = file_size_bytes / (1024 * 1024)
     if file_size_mb > MAX_ANALYSIS_FILE_MB:
         raise ValueError(
             f"Audio file is too large for in-memory analysis ({file_size_mb:.1f} MB > {MAX_ANALYSIS_FILE_MB} MB). "
             "Use a smaller source or a streaming analysis path in a future release."
         )
+
+
+def _write_wav_atomic(
+    target_wav: Path,
+    audio_data: np.ndarray,
+    samplerate: int,
+    channels: int,
+    subtype: str = "PCM_24",
+) -> Path:
+    """Atomically write a WAV file, fsync, verify PCM byte length, and replace."""
+    target_wav.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=target_wav.parent,
+            prefix=f".{target_wav.stem}_",
+            suffix=".tmp.wav",
+            delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+        sf.write(str(temp_path), audio_data, samplerate=samplerate, subtype=subtype)
+        with open(temp_path, "r+b") as sync_handle:
+            sync_handle.flush()
+            os.fsync(sync_handle.fileno())
+        bytes_per_sample = 3 if subtype == "PCM_24" else 2
+        expected_pcm_bytes = len(audio_data) * max(1, channels) * bytes_per_sample
+        actual_bytes = temp_path.stat().st_size
+        if actual_bytes <= 44 or actual_bytes < expected_pcm_bytes:
+            raise OSError(
+                f"Trimmed WAV file size is invalid ({actual_bytes} bytes; expected at least "
+                f"{expected_pcm_bytes} PCM bytes). Possible header corruption."
+            )
+        os.replace(temp_path, target_wav)
+    except Exception:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+        raise
+    return target_wav
 
 
 def estimate_audio_bpm(audio_path: str | Path) -> float:
@@ -122,20 +172,14 @@ def _format_srt_timestamp(milliseconds: int) -> str:
     return f"{hours:02}:{minutes:02}:{seconds:02},{milliseconds:03}"
 
 
-def _render_srt_sidecar(
-    source_path: str | Path,
-    start_seconds: float,
-    duration_seconds: float,
-) -> str:
-    """Return SRT cues clipped and retimed to a timeline segment."""
+def _parse_srt_cues(source_path: str | Path) -> list[tuple[int, int, str]]:
+    """Validate and parse timed cues from a SubRip .srt file."""
     source = Path(source_path).expanduser().resolve()
     if not source.is_file() or source.suffix.lower() != ".srt":
         raise ValueError(f"Subtitle file must be an existing .srt file: {source}")
 
     content = source.read_text(encoding="utf-8-sig")
-    segment_start = max(0, int(round(start_seconds * 1000)))
-    segment_end = segment_start + int(round(duration_seconds * 1000))
-    cues = []
+    parsed_cues = []
     for block in re.split(r"\r?\n\s*\r?\n", content.strip()):
         lines = block.splitlines()
         timing_index = next(
@@ -157,6 +201,23 @@ def _render_srt_sidecar(
         text = "\n".join(lines[timing_index + 1 :]).strip()
         if not text:
             raise ValueError("Invalid SRT cue: subtitle text is empty.")
+        parsed_cues.append((cue_start, cue_end, text))
+    if not parsed_cues:
+        raise ValueError("Invalid SRT file: no subtitle cues were found.")
+    return parsed_cues
+
+
+def _render_srt_sidecar(
+    source_path: str | Path,
+    start_seconds: float,
+    duration_seconds: float,
+) -> str:
+    """Return SRT cues clipped and retimed to a timeline segment."""
+    parsed_cues = _parse_srt_cues(source_path)
+    segment_start = max(0, int(round(start_seconds * 1000)))
+    segment_end = segment_start + int(round(duration_seconds * 1000))
+    cues = []
+    for cue_start, cue_end, text in parsed_cues:
         clipped_start = max(cue_start, segment_start)
         clipped_end = min(cue_end, segment_end)
         if clipped_end > clipped_start:
@@ -185,21 +246,20 @@ def write_srt_sidecar(
     start_seconds: float,
     duration_seconds: float,
 ) -> Path:
-    """Write SRT cues clipped and retimed to a timeline segment."""
+    """Atomically write SRT cues clipped and retimed to a timeline segment."""
     content = _render_srt_sidecar(source_path, start_seconds, duration_seconds)
-    output = Path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(content, encoding="utf-8")
-    return output
+    return write_text_atomic(output_path, content, encoding="utf-8")
 
 
 def derive_slug_from_audio(audio_path: str | Path) -> str:
+    """Derive a safe filename slug from an audio path, falling back to 'track'."""
     stem = Path(audio_path).stem
     for suffix in ("_master_trimmed", "_master_audio", "_trimmed", "_master"):
         if stem.casefold().endswith(suffix):
             stem = stem[: -len(suffix)]
             break
-    return re.sub(r"[^a-zA-Z0-9_]", "_", stem.lower()).strip("_")
+    slug = re.sub(r"[^a-zA-Z0-9_]", "_", stem.lower()).strip("_")
+    return slug or "track"
 
 
 def select_render_files(
@@ -385,7 +445,7 @@ def _full_song_video_frame_distribution(
 ) -> list[int]:
     target_frames = int(round(total_duration * fps))
     source_frames = [
-        max(1, int(round(float(item.get("duration", 0)) * fps)))
+        max(1, int(math.floor(float(item.get("duration", 0)) * fps + 1e-6)))
         for item in metadata
     ]
     available_frames = sum(source_frames)
@@ -418,22 +478,24 @@ class SafeLogRedirector:
         self.original_stream = original_stream
 
     def write(self, message):
-        self.original_stream.write(message)
-        self.original_stream.flush()
+        if self.original_stream is not None:
+            self.original_stream.write(message)
+            self.original_stream.flush()
         try:
             self.text_widget.after(0, self._append_text, message)
-        except Exception:
-            pass
+        except tk.TclError:
+            return
 
     def _append_text(self, message):
         try:
             self.text_widget.insert(tk.END, message)
             self.text_widget.see(tk.END)
-        except Exception:
-            pass
+        except tk.TclError:
+            return
 
     def flush(self):
-        self.original_stream.flush()
+        if self.original_stream is not None:
+            self.original_stream.flush()
 
 
 # ==============================================================================
@@ -452,41 +514,60 @@ def run_step_0_audio_analysis(
 ) -> dict:
     """Find a hook window, or analyze the whole song for a full-length timeline."""
     dry_run = dry_run or is_dry_run()
+    validate_slug(slug)
     print(f"\n[RUN] Step 0: Analyzing audio dynamics and transient beat markers for '{slug}'...")
     audio_file = Path(audio_path).resolve()
     _validate_audio_analysis_size(audio_file)
     bpm = _validate_bpm(target_bpm)
-    window_duration = _validate_duration(window_duration)
+    if not full_song:
+        window_duration = _validate_duration(window_duration)
+
+    try:
+        audio_info = sf.info(str(audio_file))
+    except Exception as exc:
+        raise ValueError(
+            f"Master audio '{audio_file.name}' cannot be opened by SoundFile for 24-bit trimming: {exc}. "
+            "Convert the file to WAV, FLAC, MP3, or OGG."
+        ) from exc
+    if audio_info.frames <= 0 or audio_info.samplerate <= 0:
+        raise ValueError(f"Master audio '{audio_file.name}' contains no readable frames.")
+    native_duration = audio_info.frames / audio_info.samplerate
 
     output_dir = _resolve_output_dir(output_dir)
 
     print(f"[INFO] Reading '{audio_file.name}' for RMS sliding-window analysis...")
     y, sr = librosa.load(str(audio_file), sr=22050, mono=True)
     total_duration = librosa.get_duration(y=y, sr=sr)
-    print(f"[INFO] Audio loaded: {total_duration:.2f}s total duration @ {sr} Hz.")
+    effective_duration = min(total_duration, native_duration)
+    print(f"[INFO] Audio loaded: {effective_duration:.2f}s total duration @ {sr} Hz.")
 
-    if not full_song and total_duration < window_duration:
-        raise ValueError(f"Audio duration ({total_duration:.2f}s) is shorter than target window ({window_duration}s).")
+    if not full_song and effective_duration < window_duration:
+        raise ValueError(f"Audio duration ({effective_duration:.2f}s) is shorter than target window ({window_duration}s).")
 
     hop_length = 512
     if full_song:
-        window_duration = math.floor(total_duration * 1000) / 1000
-        if window_duration <= 0:
-            raise ValueError("The selected audio duration is too short for a full-song timeline.")
+        window_duration = _validate_duration(math.floor(effective_duration * 1000) / 1000)
         hook_start_s = 0.0
-        print(f"[INFO] Full-song mode: using the complete {total_duration:.3f}s track.")
+        print(f"[INFO] Full-song mode: using the complete {window_duration:.3f}s track.")
     else:
         print(f"[INFO] Computing RMS energy curve across {window_duration}s window...")
         frame_length = 2048
         rms = librosa.feature.rms(y=y, frame_length=frame_length, hop_length=hop_length)[0]
         frames_per_sec = sr / hop_length
-        window_frames = int(window_duration * frames_per_sec)
+        window_frames = max(1, min(len(rms), int(window_duration * frames_per_sec)))
 
         window_kernel = np.ones(window_frames)
         integrated_energy = np.convolve(rms, window_kernel, mode="valid")
 
         best_frame_idx = int(np.argmax(integrated_energy))
-        hook_start_s = round(float(best_frame_idx / frames_per_sec), 3)
+        max_start_s = math.floor(max(0.0, effective_duration - window_duration) * 1000) / 1000
+        hook_start_s = min(round(float(best_frame_idx / frames_per_sec), 3), max_start_s)
+        native_trim_frames = int(window_duration * audio_info.samplerate)
+        while (
+            hook_start_s > 0.0
+            and int(hook_start_s * audio_info.samplerate) + native_trim_frames > audio_info.frames
+        ):
+            hook_start_s = max(0.0, round(hook_start_s - 0.001, 3))
     hook_end_s = round(hook_start_s + window_duration, 3)
     print(f"[SUCCESS] Hook window identified: {hook_start_s:.3f}s -> {hook_end_s:.3f}s ({window_duration:.1f}s window)")
 
@@ -512,9 +593,16 @@ def run_step_0_audio_analysis(
         print(f"[DRY-RUN] Would write hook timestamps: {hook_file}")
         print(f"[DRY-RUN] Would write {len(relative_beats)} beat markers: {beats_file}")
     else:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        hook_file.write_text(f"{hook_start_s:.3f}\n{hook_end_s:.3f}\n{window_duration:.3f}\n", encoding="utf-8")
-        beats_file.write_text("\n".join(f"{b:.3f}" for b in relative_beats) + "\n", encoding="utf-8")
+        write_text_atomic(
+            hook_file,
+            f"{hook_start_s:.3f}\n{hook_end_s:.3f}\n{window_duration:.3f}\n",
+            encoding="utf-8",
+        )
+        write_text_atomic(
+            beats_file,
+            "\n".join(f"{b:.3f}" for b in relative_beats) + "\n",
+            encoding="utf-8",
+        )
         print(f"[SUCCESS] Saved hook timestamps: {hook_file.name}")
         print(f"[SUCCESS] Saved relative beat markers: {beats_file.name}")
 
@@ -656,12 +744,15 @@ def run_step_2_audio_trimmer(
             f"Expected {total_frames} frames, got {len(audio_data)} while trimming '{audio_path}'."
         )
 
-    sf.write(str(target_wav), audio_data, samplerate=sr, subtype="PCM_24")
+    _write_wav_atomic(
+        target_wav,
+        audio_data,
+        samplerate=sr,
+        channels=channels,
+        subtype="PCM_24",
+    )
 
     file_size_mb = target_wav.stat().st_size / (1024 * 1024)
-    if file_size_mb < 1.0:
-        raise IOError(f"Trimmed WAV file size is abnormally small ({file_size_mb:.2f} MB). Possible 44-byte header corruption.")
-
     print(f"[SUCCESS] Exported 24-bit master audio: {target_wav.name} ({file_size_mb:.2f} MB, {sr} Hz, {channels} ch).")
     return target_wav
 
@@ -813,7 +904,6 @@ def run_step_4_generate_davinci_xml(
         )
         source_duration = clip_dur / fps if is_still else video_meta["duration"]
         source_frames = max(1, int(round(source_duration * actual_source_fps)))
-        source_clip_frames = max(1, int(round((clip_dur / fps) * actual_source_fps)))
         file_url = _file_path_url(v_file)
         video_clip_id = f"video-{clip_index}"
         file_id = f"file-shot-{clip_index}"
@@ -824,7 +914,7 @@ def run_step_4_generate_davinci_xml(
         ET.SubElement(clip_item, "duration").text = str(clip_dur)
         _append_rate(clip_item, fps)
         ET.SubElement(clip_item, "in").text = "0"
-        ET.SubElement(clip_item, "out").text = str(source_clip_frames)
+        ET.SubElement(clip_item, "out").text = str(clip_dur)
         ET.SubElement(clip_item, "start").text = str(start_frame)
         ET.SubElement(clip_item, "end").text = str(end_frame)
 
@@ -902,7 +992,7 @@ def run_step_4_generate_davinci_xml(
     if dry_run:
         print(f"[DRY-RUN] Would write {timeline_xml}")
         return timeline_xml
-    timeline_xml.write_text(xml_content, encoding="utf-8")
+    write_text_atomic(timeline_xml, xml_content, encoding="utf-8")
     print(f"[SUCCESS] Timeline XML successfully written to: {timeline_xml.name}")
     return timeline_xml
 
@@ -1003,13 +1093,14 @@ def execute_pipeline(
     subtitle_path: str | Path | None = None,
 ) -> Path | None:
     output_path = _resolve_output_dir(output_dir)
+    validate_slug(slug)
     dry_run = dry_run or is_dry_run()
     if full_song:
         _validate_audio_analysis_size(Path(audio_path).expanduser().resolve())
         audio_metadata = probe_media(audio_path)
         if not audio_metadata["has_audio"]:
             raise ValueError(f"No audio stream found in master audio: {audio_path}")
-        duration = _validate_duration(audio_metadata["duration"])
+        duration = math.floor(_validate_duration(audio_metadata["duration"]) * 1000) / 1000
 
     extensions = IMAGE_EXTENSIONS if image_only else VIDEO_EXTENSIONS
     if dry_run:
@@ -1027,6 +1118,12 @@ def execute_pipeline(
             subtitle_path,
         )
         return None
+
+    if subtitle_path:
+        if full_song:
+            _render_srt_sidecar(subtitle_path, 0.0, duration)
+        else:
+            _parse_srt_cues(subtitle_path)
 
     selected_files = select_render_files(
         renders_path, include_patterns, exclude_patterns, extensions
@@ -1108,21 +1205,24 @@ def execute_pipeline(
 def verify_pipeline_outputs(
     slug: str,
     renders_dir: str | None = None,
-    duration: float = 40.0,
+    duration: float | None = None,
     output_dir: str | Path | None = None,
     image_only: bool = False,
     include_subtitles: bool = False,
 ) -> bool:
     """Check generated files and validate the existing XML without modifying them."""
-    duration = _validate_duration(duration)
+    validate_slug(slug)
+    if duration is not None:
+        duration = _validate_duration(duration)
     output_dir = _resolve_output_dir(output_dir)
     master_wav = output_dir / f"{slug}{MASTER_AUDIO_SUFFIX}"
     if not master_wav.is_file():
         legacy_master_wav = output_dir / f"{slug}{LEGACY_MASTER_AUDIO_SUFFIX}"
         if legacy_master_wav.is_file():
             master_wav = legacy_master_wav
+    hook_file = output_dir / f"{slug}_hooktimestamp.txt"
     required = [
-        output_dir / f"{slug}_hooktimestamp.txt",
+        hook_file,
         output_dir / f"{slug}_thebeats.txt",
         master_wav,
         output_dir / f"{slug}_davinci_timeline.xml",
@@ -1155,6 +1255,24 @@ def verify_pipeline_outputs(
     xml_path = output_dir / f"{slug}_davinci_timeline.xml"
     if not verify_davinci_xml(str(xml_path)):
         raise RuntimeError(f"Timeline verification failed: {xml_path}")
+
+    hook_lines = [
+        line.strip()
+        for line in hook_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if len(hook_lines) >= 3:
+        expected_duration = _validate_duration(float(hook_lines[2]))
+        xml_root = ET.parse(xml_path).getroot()
+        xml_frames = int(xml_root.findtext("./sequence/duration", "0").strip())
+        expected_frames = int(round(expected_duration * 24))
+        if abs(xml_frames - expected_frames) > 1:
+            raise RuntimeError(
+                f"Timeline duration mismatch against {hook_file.name}: "
+                f"expected ~{expected_frames} frames ({expected_duration:.3f}s), "
+                f"found {xml_frames} frames."
+            )
+
     if include_subtitles and not subtitle_file.is_file():
         raise FileNotFoundError(f"Missing generated subtitle sidecar: {subtitle_file}")
     print(f"[SUCCESS] Existing pipeline outputs verified: {slug}")
@@ -1169,11 +1287,15 @@ def parse_cli() -> argparse.Namespace:
 def cli_bootstrap() -> argparse.Namespace:
     """Handle CLI actions before launching the GUI."""
     parser = build_argument_parser()
-    args = parse_cli()
+    args = parser.parse_args()
     if args.dry_run:
         print("[INFO] HMS DRY-RUN mode enabled.")
     try:
-        handled = dispatch_cli(args, gui_factory=HMSMasterGUI)
+        handled = dispatch_cli(
+            args,
+            gui_factory=HMSMasterGUI,
+            selftest_runner=run_selftest,
+        )
     except Exception as error:
         parser.error(str(error))
     if handled:
@@ -1377,10 +1499,14 @@ class HMSMasterGUI(tk.Tk):
             command=lambda: self._run_step_async(0),
         )
         self.step_0_btn.pack(side="left", expand=True, fill="x", padx=2)
-        tk.Button(step_row, text="Step 1 (Renamer)", bg=self.btn_bg, fg=self.fg_color, command=lambda: self._run_step_async(1)).pack(side="left", expand=True, fill="x", padx=2)
-        tk.Button(step_row, text="Step 2 (Trimmer)", bg=self.btn_bg, fg=self.fg_color, command=lambda: self._run_step_async(2)).pack(side="left", expand=True, fill="x", padx=2)
-        tk.Button(step_row, text="Step 3 (Sync)", bg=self.btn_bg, fg=self.fg_color, command=lambda: self._run_step_async(3)).pack(side="left", expand=True, fill="x", padx=2)
-        tk.Button(step_row, text="Step 4 (FCP7 XML)", bg=self.btn_bg, fg=self.fg_color, command=lambda: self._run_step_async(4)).pack(side="left", expand=True, fill="x", padx=2)
+        self.step_1_btn = tk.Button(step_row, text="Step 1 (Renamer)", bg=self.btn_bg, fg=self.fg_color, command=lambda: self._run_step_async(1))
+        self.step_1_btn.pack(side="left", expand=True, fill="x", padx=2)
+        self.step_2_btn = tk.Button(step_row, text="Step 2 (Trimmer)", bg=self.btn_bg, fg=self.fg_color, command=lambda: self._run_step_async(2))
+        self.step_2_btn.pack(side="left", expand=True, fill="x", padx=2)
+        self.step_3_btn = tk.Button(step_row, text="Step 3 (Sync)", bg=self.btn_bg, fg=self.fg_color, command=lambda: self._run_step_async(3))
+        self.step_3_btn.pack(side="left", expand=True, fill="x", padx=2)
+        self.step_4_btn = tk.Button(step_row, text="Step 4 (FCP7 XML)", bg=self.btn_bg, fg=self.fg_color, command=lambda: self._run_step_async(4))
+        self.step_4_btn.pack(side="left", expand=True, fill="x", padx=2)
 
         safety_row = tk.Frame(ctrl_frame, bg=self.bg_color)
         safety_row.pack(fill="x", padx=8, pady=(0, 6))
@@ -1403,30 +1529,43 @@ class HMSMasterGUI(tk.Tk):
             fg=self.fg_color,
             command=self._list_runs_gui,
         ).pack(side="left", padx=4)
-        tk.Button(
+        self.rollback_btn = tk.Button(
             safety_row,
             text="ROLLBACK LAST RUN",
             bg="#9c2b2e",
             fg="white",
             command=self._rollback_last_run_gui,
-        ).pack(side="left", padx=4)
-        tk.Button(
+        )
+        self.rollback_btn.pack(side="left", padx=4)
+        self.restore_btn = tk.Button(
             safety_row,
             text="RESTORE RUN",
             bg="#715500",
             fg="white",
             command=self._restore_run_gui,
-        ).pack(side="left", padx=4)
+        )
+        self.restore_btn.pack(side="left", padx=4)
 
         verify_row = tk.Frame(ctrl_frame, bg=self.bg_color)
         verify_row.pack(fill="x", padx=8, pady=(0, 6))
-        tk.Button(
+        self.verify_btn = tk.Button(
             verify_row,
             text="VERIFY ONLY",
             bg=self.btn_bg,
             fg=self.fg_color,
             command=self._verify_only_async,
-        ).pack(side="left", expand=True, fill="x", padx=2)
+        )
+        self.verify_btn.pack(side="left", expand=True, fill="x", padx=2)
+
+        self._action_buttons = [
+            self.step_1_btn,
+            self.step_2_btn,
+            self.step_3_btn,
+            self.step_4_btn,
+            self.rollback_btn,
+            self.restore_btn,
+            self.verify_btn,
+        ]
 
         console_frame = tk.LabelFrame(self, text=" Diagnostic Stream (SafeLogRedirector) ", bg=self.bg_color, fg=self.accent_color, font=("Consolas", 10, "bold"))
         console_frame.pack(fill="both", expand=True, padx=15, pady=(6, 12))
@@ -1435,7 +1574,7 @@ class HMSMasterGUI(tk.Tk):
         self.console_text.pack(fill="both", expand=True, padx=6, pady=6)
 
     def _browse_audio(self):
-        file_path = filedialog.askopenfilename(filetypes=[("Audio Files", "*.wav;*.mp3;*.flac;*.m4a"), ("All Files", "*.*")])
+        file_path = filedialog.askopenfilename(filetypes=[("Audio Files", "*.wav;*.flac;*.mp3;*.ogg"), ("All Files", "*.*")])
         if file_path:
             self.audio_var.set(file_path)
             derived_slug = derive_slug_from_audio(file_path)
@@ -1517,7 +1656,43 @@ class HMSMasterGUI(tk.Tk):
                 state="disabled" if estimating or running else "normal"
             )
         if step_0_btn is not None:
-            step_0_btn.config(state="disabled" if estimating else "normal")
+            step_0_btn.config(
+                state="disabled" if estimating or running else "normal"
+            )
+        for button in self.__dict__.get("_action_buttons", ()):
+            button.config(state="disabled" if running else "normal")
+
+    def _snapshot_form_state(self) -> dict:
+        """Read all Tkinter form variables on the main thread before spawning workers."""
+        media_mode_var = self.__dict__.get("media_mode_var")
+        duration_mode_var = self.__dict__.get("image_duration_var")
+        subtitles_var = self.__dict__.get("subtitles_var")
+        subtitle_var = self.__dict__.get("subtitle_var")
+        dry_run_var = self.__dict__.get("dry_run_var")
+        output_var = self.__dict__.get("output_var")
+        include_var = self.__dict__.get("include_var")
+        exclude_var = self.__dict__.get("exclude_var")
+        return {
+            "audio_path": self.audio_var.get().strip(),
+            "renders_path": self.renders_var.get().strip(),
+            "output_dir": output_var.get().strip() if output_var is not None else "",
+            "slug": self.slug_var.get().strip(),
+            "bpm": self.bpm_var.get().strip(),
+            "duration": self.duration_var.get().strip(),
+            "dry_run": bool(dry_run_var.get()) if dry_run_var is not None else False,
+            "include_patterns": parse_file_patterns(include_var.get()) if include_var is not None else [],
+            "exclude_patterns": parse_file_patterns(exclude_var.get()) if exclude_var is not None else [],
+            "image_only": (
+                media_mode_var is not None
+                and media_mode_var.get() == "Image-only Lyric Video"
+            ),
+            "full_song": (
+                duration_mode_var is not None
+                and duration_mode_var.get() == "Full song"
+            ),
+            "include_subtitles": bool(subtitles_var.get()) if subtitles_var is not None else False,
+            "subtitle_path": subtitle_var.get().strip() if subtitle_var is not None else "",
+        }
 
     def _browse_renders(self):
         folder_path = filedialog.askdirectory(
@@ -1586,15 +1761,21 @@ class HMSMasterGUI(tk.Tk):
         if self.__dict__.get("_bpm_estimation_pending", False):
             print("[WARN] Wait for BPM estimation to finish before starting the pipeline.")
             return
+        if self.__dict__.get("_pipeline_running", False):
+            print("[WARN] Another HMS operation is already running.")
+            return
         self._pipeline_running = True
         self._refresh_bpm_dependent_controls()
-        dry_run = self.dry_run_var.get()
-        output_dir = self.output_var.get().strip()
-        include_patterns = parse_file_patterns(self.include_var.get())
-        exclude_patterns = parse_file_patterns(self.exclude_var.get())
+        snapshot = self._snapshot_form_state()
         threading.Thread(
             target=self._execute_pipeline_worker,
-            args=(dry_run, output_dir, include_patterns, exclude_patterns),
+            args=(
+                snapshot["dry_run"],
+                snapshot["output_dir"],
+                snapshot["include_patterns"],
+                snapshot["exclude_patterns"],
+                snapshot,
+            ),
             daemon=True,
         ).start()
 
@@ -1604,41 +1785,37 @@ class HMSMasterGUI(tk.Tk):
         output_dir: str | None = None,
         include_patterns: Sequence[str] | None = None,
         exclude_patterns: Sequence[str] | None = None,
+        config: dict | None = None,
     ):
         set_dry_run(dry_run)
         try:
             if self.__dict__.get("_bpm_estimation_pending", False):
                 print("[WARN] Pipeline cancelled because BPM estimation is still in progress.")
                 return
-            audio_path = self.audio_var.get().strip()
-            renders_path = self.renders_var.get().strip()
-            slug = self.slug_var.get().strip()
-            bpm = _validate_bpm(self.bpm_var.get().strip())
-            duration = _validate_duration(self.duration_var.get().strip())
+            state = config if config is not None else self._snapshot_form_state()
+            audio_path = state["audio_path"]
+            renders_path = state["renders_path"]
+            slug = state["slug"]
+            bpm = _validate_bpm(state["bpm"])
+            image_only = state["image_only"]
+            full_song = state["full_song"]
+            duration = (
+                40.0
+                if full_song
+                else _validate_duration(state["duration"])
+            )
 
             if not audio_path:
                 print("[ERROR] Please select a master audio file.")
                 return
 
-            media_mode_var = self.__dict__.get("media_mode_var")
-            image_only = (
-                media_mode_var is not None
-                and media_mode_var.get() == "Image-only Lyric Video"
-            )
-            duration_mode_var = self.__dict__.get("image_duration_var")
-            full_song = (
-                duration_mode_var is not None
-                and duration_mode_var.get() == "Full song"
-            )
-            subtitles_var = self.__dict__.get("subtitles_var")
-            subtitle_var = self.__dict__.get("subtitle_var")
             subtitle_path = None
-            if subtitles_var is not None and subtitles_var.get():
-                if subtitle_var is None or not subtitle_var.get().strip():
+            if state["include_subtitles"]:
+                if not state["subtitle_path"]:
                     raise ValueError(
                         "Choose an SRT subtitle file or turn off Include SRT subtitles."
                     )
-                subtitle_path = subtitle_var.get().strip()
+                subtitle_path = state["subtitle_path"]
 
             xml_path = execute_pipeline(
                 audio_path,
@@ -1666,7 +1843,12 @@ class HMSMasterGUI(tk.Tk):
             print(f"[ERROR] Pipeline failed: {str(e)}")
             print(traceback.format_exc())
         finally:
-            self.run_all_btn.after(0, self._complete_pipeline_ui)
+            run_all_btn = self.__dict__.get("run_all_btn")
+            if run_all_btn is not None:
+                try:
+                    run_all_btn.after(0, self._complete_pipeline_ui)
+                except tk.TclError:
+                    pass
 
     def _complete_pipeline_ui(self) -> None:
         self._pipeline_running = False
@@ -1676,13 +1858,22 @@ class HMSMasterGUI(tk.Tk):
         if step_idx == 0 and self.__dict__.get("_bpm_estimation_pending", False):
             print("[WARN] Wait for BPM estimation to finish before running Step 0.")
             return
-        dry_run = self.dry_run_var.get()
-        output_dir = self.output_var.get().strip()
-        include_patterns = parse_file_patterns(self.include_var.get())
-        exclude_patterns = parse_file_patterns(self.exclude_var.get())
+        if self.__dict__.get("_pipeline_running", False):
+            print("[WARN] Another HMS operation is already running.")
+            return
+        self._pipeline_running = True
+        self._refresh_bpm_dependent_controls()
+        snapshot = self._snapshot_form_state()
         threading.Thread(
             target=self._step_worker,
-            args=(step_idx, dry_run, output_dir, include_patterns, exclude_patterns),
+            args=(
+                step_idx,
+                snapshot["dry_run"],
+                snapshot["output_dir"],
+                snapshot["include_patterns"],
+                snapshot["exclude_patterns"],
+                snapshot,
+            ),
             daemon=True,
         ).start()
 
@@ -1693,30 +1884,28 @@ class HMSMasterGUI(tk.Tk):
         output_dir: str | None = None,
         include_patterns: Sequence[str] | None = None,
         exclude_patterns: Sequence[str] | None = None,
+        config: dict | None = None,
     ):
-        if step_idx == 0 and self.__dict__.get("_bpm_estimation_pending", False):
-            print("[WARN] Step 0 cancelled because BPM estimation is still in progress.")
-            return
-        set_dry_run(dry_run)
         try:
-            audio_path = self.audio_var.get().strip()
-            renders_path = self.renders_var.get().strip()
-            slug = self.slug_var.get().strip()
-            bpm = _validate_bpm(self.bpm_var.get().strip())
-            duration = _validate_duration(self.duration_var.get().strip())
-            mode_var = self.__dict__.get("media_mode_var")
-            image_only = (
-                mode_var is not None
-                and mode_var.get() == "Image-only Lyric Video"
-            )
-            duration_mode_var = self.__dict__.get("image_duration_var")
-            full_song = (
-                duration_mode_var is not None
-                and duration_mode_var.get() == "Full song"
-            )
+            if step_idx == 0 and self.__dict__.get("_bpm_estimation_pending", False):
+                print("[WARN] Step 0 cancelled because BPM estimation is still in progress.")
+                return
+            set_dry_run(dry_run)
+            state = config if config is not None else self._snapshot_form_state()
+            audio_path = state["audio_path"]
+            renders_path = state["renders_path"]
+            slug = state["slug"]
+            image_only = state["image_only"]
+            full_song = state["full_song"]
             if step_idx == 0:
-                if full_song:
-                    duration = _validate_duration(probe_media(audio_path)["duration"])
+                if not audio_path:
+                    raise ValueError("Please select a master audio file.")
+                bpm = _validate_bpm(state["bpm"])
+                duration = (
+                    math.floor(_validate_duration(probe_media(audio_path)["duration"]) * 1000) / 1000
+                    if full_song
+                    else _validate_duration(state["duration"])
+                )
                 run_step_0_audio_analysis(
                     audio_path,
                     slug,
@@ -1741,6 +1930,8 @@ class HMSMasterGUI(tk.Tk):
                     selected_files=selected_files,
                 )
             elif step_idx == 2:
+                if not audio_path:
+                    raise ValueError("Please select a master audio file.")
                 run_step_2_audio_trimmer(audio_path, slug, dry_run=dry_run, output_dir=output_dir)
             elif step_idx == 3:
                 run_step_3_sync_metadata(slug, output_dir)
@@ -1754,6 +1945,8 @@ class HMSMasterGUI(tk.Tk):
                     duration = _validate_duration(
                         float(hook_file.read_text(encoding="utf-8").splitlines()[2])
                     )
+                else:
+                    duration = _validate_duration(state["duration"])
                 run_step_4_generate_davinci_xml(
                     slug,
                     renders_path,
@@ -1767,21 +1960,30 @@ class HMSMasterGUI(tk.Tk):
         except Exception as e:
             print(f"[ERROR] Step {step_idx} execution error: {str(e)}")
             print(traceback.format_exc())
+        finally:
+            run_all_btn = self.__dict__.get("run_all_btn")
+            if run_all_btn is not None:
+                try:
+                    run_all_btn.after(0, self._complete_pipeline_ui)
+                except tk.TclError:
+                    pass
 
     def _verify_only_async(self):
-        mode_var = self.__dict__.get("media_mode_var")
-        image_only = mode_var is not None and mode_var.get() == "Image-only Lyric Video"
-        subtitles_var = self.__dict__.get("subtitles_var")
-        include_subtitles = subtitles_var is not None and subtitles_var.get()
+        if self.__dict__.get("_pipeline_running", False):
+            print("[WARN] Another HMS operation is already running.")
+            return
+        self._pipeline_running = True
+        self._refresh_bpm_dependent_controls()
+        snapshot = self._snapshot_form_state()
         threading.Thread(
             target=self._verify_only_worker,
             args=(
-                self.slug_var.get().strip(),
-                self.renders_var.get().strip(),
-                self.duration_var.get().strip(),
-                self.output_var.get().strip(),
-                image_only,
-                include_subtitles,
+                snapshot["slug"],
+                snapshot["renders_path"],
+                "" if snapshot["full_song"] else snapshot["duration"],
+                snapshot["output_dir"],
+                snapshot["image_only"],
+                snapshot["include_subtitles"],
             ),
             daemon=True,
         ).start()
@@ -1796,10 +1998,11 @@ class HMSMasterGUI(tk.Tk):
         include_subtitles: bool = False,
     ):
         try:
+            parsed_duration = float(duration) if duration else None
             verify_pipeline_outputs(
                 slug,
                 renders_dir,
-                float(duration),
+                parsed_duration,
                 output_dir,
                 image_only,
                 include_subtitles,
@@ -1807,6 +2010,13 @@ class HMSMasterGUI(tk.Tk):
         except Exception as error:
             print(f"[ERROR] Verify-only failed: {error}")
             print(traceback.format_exc())
+        finally:
+            run_all_btn = self.__dict__.get("run_all_btn")
+            if run_all_btn is not None:
+                try:
+                    run_all_btn.after(0, self._complete_pipeline_ui)
+                except tk.TclError:
+                    pass
 
     def _list_runs_gui(self):
         try:
@@ -1826,11 +2036,19 @@ class HMSMasterGUI(tk.Tk):
             messagebox.showerror("Error", str(error), parent=self)
 
     def _rollback_last_run_gui(self):
+        if self.__dict__.get("_pipeline_running", False):
+            print("[WARN] Wait for the current HMS operation to finish before rolling back.")
+            return
         if not messagebox.askyesno("Rollback last run", "Restore the most recent completed or failed run?"):
             return
+        self._pipeline_running = True
+        self._refresh_bpm_dependent_controls()
         threading.Thread(target=self._recovery_worker, args=(None,), daemon=True).start()
 
     def _restore_run_gui(self):
+        if self.__dict__.get("_pipeline_running", False):
+            print("[WARN] Wait for the current HMS operation to finish before restoring.")
+            return
         run_id = simpledialog.askstring(
             "Restore run",
             "Enter a run ID (for example, run_003):",
@@ -1840,6 +2058,8 @@ class HMSMasterGUI(tk.Tk):
             return
         if not messagebox.askyesno("Restore run", f"Restore {run_id} and undo its renames and outputs?"):
             return
+        self._pipeline_running = True
+        self._refresh_bpm_dependent_controls()
         threading.Thread(target=self._recovery_worker, args=(run_id,), daemon=True).start()
 
     def _recovery_worker(self, run_id):
@@ -1850,6 +2070,110 @@ class HMSMasterGUI(tk.Tk):
         except Exception as error:
             print(f"[ERROR] Restore failed: {error}")
             print(traceback.format_exc())
+        finally:
+            run_all_btn = self.__dict__.get("run_all_btn")
+            if run_all_btn is not None:
+                try:
+                    run_all_btn.after(0, self._complete_pipeline_ui)
+                except tk.TclError:
+                    pass
+
+
+def run_selftest() -> bool:
+    """Run isolated self-tests for HMS core pipeline steps, clamping, and XML output."""
+    from unittest.mock import patch
+    from hms_v31_patcher import verify_davinci_xml
+
+    try:
+        assert derive_slug_from_audio("C:\\audio\\Project_Master.wav") == "project"
+        assert derive_slug_from_audio("C:\\audio\\_master.wav") == "track"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            out_dir = root / "output"
+            renders = root / "renders"
+            out_dir.mkdir()
+            renders.mkdir()
+
+            # 1. Verify end-of-track RMS window clamps cleanly and Step 2 trims without short-read.
+            sr = 22050
+            audio_len_s = 10.0
+            samples = np.zeros((int(audio_len_s * sr), 2), dtype=np.float32)
+            # Place highest energy in the final 4 seconds.
+            t = np.linspace(0, 4.0, int(4.0 * sr), endpoint=False, dtype=np.float32)
+            tone = 0.5 * np.sin(2.0 * np.pi * 220.0 * t)
+            samples[-len(tone) :, 0] = tone
+            samples[-len(tone) :, 1] = tone
+            audio_wav = root / "end_heavy.wav"
+            sf.write(str(audio_wav), samples, samplerate=sr, subtype="PCM_24")
+
+            analysis = run_step_0_audio_analysis(
+                str(audio_wav),
+                "demo",
+                target_bpm=120.0,
+                window_duration=4.0,
+                output_dir=out_dir,
+            )
+            assert analysis["hook_start_s"] + 4.0 <= audio_len_s + 1e-6
+            trimmed = run_step_2_audio_trimmer(str(audio_wav), "demo", output_dir=out_dir)
+            assert trimmed.is_file() and trimmed.stat().st_size > 44
+
+            # 2. Verify unsupported .m4a extension is rejected before any mutation.
+            fake_m4a = root / "song.m4a"
+            fake_m4a.write_bytes(b"not-a-wav")
+            try:
+                _validate_audio_analysis_size(fake_m4a)
+                raise AssertionError("Expected .m4a to be rejected")
+            except ValueError:
+                pass
+
+            # 3. Verify 60fps clip emits 24fps clipitem <out> matching clip duration.
+            clip = renders / "shot1.mp4"
+            clip.write_bytes(b"video")
+            with patch(
+                f"{__name__}.probe_media",
+                side_effect=[
+                    {
+                        "has_audio": True,
+                        "duration": 4.0,
+                        "samplerate": sr,
+                        "channels": 2,
+                        "depth": 24,
+                    },
+                    {
+                        "has_video": True,
+                        "has_audio": False,
+                        "duration": 4.0,
+                        "width": 1920,
+                        "height": 1080,
+                        "fps": "60",
+                        "samplerate": 48000,
+                        "channels": 2,
+                        "depth": 24,
+                    },
+                ],
+            ):
+                xml_path = run_step_4_generate_davinci_xml(
+                    "demo",
+                    str(renders),
+                    fps=24,
+                    total_duration=4.0,
+                    output_dir=out_dir,
+                    selected_files=[clip],
+                )
+            xml_root = ET.parse(xml_path).getroot()
+            clip_el = xml_root.find("./sequence/media/video/track/clipitem")
+            assert clip_el is not None
+            assert clip_el.findtext("out") == "96"
+            assert clip_el.findtext("./file/duration") == "240"
+            assert verify_davinci_xml(str(xml_path)) is True
+
+        print("[SELFTEST] hms_master_gui: PASS")
+        return True
+    except Exception as exc:
+        logger.exception("hms_master_gui selftest failed: %s", exc)
+        print(f"[SELFTEST] hms_master_gui: FAIL ({exc})")
+        return False
 
 
 def main():

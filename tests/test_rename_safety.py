@@ -1053,5 +1053,353 @@ class LyricImageVideoTests(unittest.TestCase):
         self.assertEqual(subtitle_file.read_text(encoding="utf-8"), "original\n")
 
 
+class AuditAndSafetyRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name).resolve()
+
+    def tearDown(self):
+        set_dry_run(False)
+        self.temp_dir.cleanup()
+
+    def test_end_of_track_rms_hook_clamps_and_trims_short_wav_cleanly(self):
+        import soundfile as sf
+        from hms_master_gui import run_step_0_audio_analysis
+
+        sr = 22050
+        samples = np.zeros((int(10.0 * sr), 2), dtype=np.float32)
+        t = np.linspace(0, 4.0, int(4.0 * sr), endpoint=False, dtype=np.float32)
+        tone = 0.5 * np.sin(2.0 * np.pi * 220.0 * t)
+        samples[-len(tone) :, 0] = tone
+        samples[-len(tone) :, 1] = tone
+        audio = self.root / "outro_heavy.wav"
+        sf.write(str(audio), samples, samplerate=sr, subtype="PCM_24")
+        out_dir = self.root / "output"
+
+        result = run_step_0_audio_analysis(
+            str(audio),
+            "outro_heavy",
+            target_bpm=120.0,
+            window_duration=4.0,
+            output_dir=out_dir,
+        )
+        self.assertLessEqual(result["hook_start_s"] + 4.0, 10.0 + 1e-6)
+
+        trimmed = run_step_2_audio_trimmer(
+            str(audio),
+            "outro_heavy",
+            output_dir=out_dir,
+        )
+        self.assertTrue(trimmed.is_file())
+        info = sf.info(str(trimmed))
+        self.assertEqual(info.frames, int(4.0 * sr))
+        self.assertEqual(info.subtype, "PCM_24")
+
+    def test_non_24fps_video_emits_24fps_clipitem_out_and_source_fps_file_duration(self):
+        from hms_v31_patcher import verify_davinci_xml
+
+        output = self.root / "output"
+        renders = self.root / "renders"
+        output.mkdir()
+        renders.mkdir()
+        clip_30 = renders / "shot1.mp4"
+        clip_60 = renders / "shot2.mp4"
+        clip_30.write_bytes(b"video30")
+        clip_60.write_bytes(b"video60")
+        (output / f"track{MASTER_AUDIO_SUFFIX}").write_bytes(b"audio")
+        (output / "track_thebeats.txt").write_text("1.0\n", encoding="utf-8")
+
+        audio_meta = {
+            "has_audio": True,
+            "duration": 20.0,
+            "samplerate": 48000,
+            "channels": 2,
+            "depth": 24,
+        }
+        clip_metas = [
+            {
+                "has_video": True,
+                "has_audio": False,
+                "duration": 10.0,
+                "width": 1920,
+                "height": 1080,
+                "fps": "30",
+                "samplerate": 48000,
+                "channels": 2,
+                "depth": 24,
+            },
+            {
+                "has_video": True,
+                "has_audio": False,
+                "duration": 10.0,
+                "width": 1920,
+                "height": 1080,
+                "fps": "60",
+                "samplerate": 48000,
+                "channels": 2,
+                "depth": 24,
+            },
+        ]
+
+        with patch("hms_master_gui.probe_media", side_effect=[audio_meta, *clip_metas]):
+            xml_path = run_step_4_generate_davinci_xml(
+                "track",
+                str(renders),
+                fps=24,
+                total_duration=20.0,
+                output_dir=output,
+                selected_files=[clip_30, clip_60],
+                full_song_video=True,
+            )
+
+        root = ET.parse(xml_path).getroot()
+        clips = root.findall("./sequence/media/video/track/clipitem")
+        self.assertEqual([c.findtext("out") for c in clips], ["240", "240"])
+        self.assertEqual([c.findtext("./file/duration") for c in clips], ["300", "600"])
+        self.assertTrue(verify_davinci_xml(str(xml_path)))
+
+    def test_interrupted_restore_resumes_when_clip_already_at_destination(self):
+        renders = self.root / "renders"
+        output = self.root / "output"
+        renders.mkdir()
+        output.mkdir()
+        (output / "track_hooktimestamp.txt").write_text("0\n40\n40\n", encoding="utf-8")
+        clip1 = renders / "shot1.mp4"
+        clip2 = renders / "shot2.mp4"
+        clip1.write_bytes(b"first")
+        clip2.write_bytes(b"second")
+
+        store = RollbackStore(root_dir=self.root)
+        run_id = store.begin_run("track", str(self.root / "master.wav"), str(renders), output)
+        store.set_rename_map(
+            run_id,
+            [
+                {"original": "orig_a.mp4", "new": "shot1.mp4"},
+                {"original": "orig_b.mp4", "new": "shot2.mp4"},
+            ],
+            state="completed",
+        )
+        (output / "track_hooktimestamp.txt").write_text("5\n45\n40\n", encoding="utf-8")
+        store.finish_run(run_id, "completed", marker_count=1)
+
+        clip1.rename(renders / "orig_a.mp4")
+        manifest = store._read_manifest(run_id)
+        manifest["status"] = "restoring"
+        store._save_manifest(manifest)
+
+        restored = store.restore_run(run_id)
+        self.assertEqual(restored["status"], "restored")
+        self.assertEqual((renders / "orig_a.mp4").read_bytes(), b"first")
+        self.assertEqual((renders / "orig_b.mp4").read_bytes(), b"second")
+        self.assertEqual(
+            (output / "track_hooktimestamp.txt").read_text(encoding="utf-8"),
+            "0\n40\n40\n",
+        )
+
+    def test_failed_clip_rename_during_restore_leaves_output_dir_untouched(self):
+        renders = self.root / "renders"
+        output = self.root / "output"
+        renders.mkdir()
+        output.mkdir()
+        hook_file = output / "track_hooktimestamp.txt"
+        hook_file.write_text("before\n", encoding="utf-8")
+        clip = renders / "shot1.mp4"
+        clip.write_bytes(b"clip")
+
+        store = RollbackStore(root_dir=self.root)
+        run_id = store.begin_run("track", str(self.root / "master.wav"), str(renders), output)
+        store.set_rename_map(
+            run_id,
+            [{"original": "orig_a.mp4", "new": "shot1.mp4"}],
+            state="completed",
+        )
+        hook_file.write_text("after\n", encoding="utf-8")
+        store.finish_run(run_id, "completed", marker_count=1)
+
+        with patch.object(Path, "rename", side_effect=PermissionError("Locked by Resolve")):
+            with self.assertRaises(PermissionError):
+                store.restore_run(run_id)
+
+        self.assertEqual(hook_file.read_text(encoding="utf-8"), "after\n")
+        self.assertTrue(clip.is_file())
+
+    def test_unsupported_m4a_and_bad_srt_rejected_before_rollback_or_rename(self):
+        renders = self.root / "renders"
+        output = self.root / "output"
+        renders.mkdir()
+        output.mkdir()
+        clip = renders / "shot_a.mp4"
+        clip.write_bytes(b"video")
+        bad_audio = self.root / "song.m4a"
+        bad_audio.write_bytes(b"m4a-data")
+        valid_audio = self.root / "song.wav"
+        valid_audio.write_bytes(b"wav-data")
+        bad_srt = self.root / "broken.srt"
+        bad_srt.write_text("not a valid subtitle file\n", encoding="utf-8")
+
+        with (
+            patch("hms_master_gui.RollbackStore") as store_mock,
+            patch("hms_master_gui.run_step_1_shot_renamer") as renamer_mock,
+        ):
+            with self.assertRaisesRegex(ValueError, "Unsupported audio format"):
+                execute_pipeline(
+                    str(bad_audio),
+                    str(renders),
+                    "track",
+                    output_dir=output,
+                    include_patterns=["shot_a.mp4"],
+                    full_song=True,
+                )
+            with self.assertRaisesRegex(ValueError, "Invalid SRT"):
+                execute_pipeline(
+                    str(valid_audio),
+                    str(renders),
+                    "track",
+                    output_dir=output,
+                    include_patterns=["shot_a.mp4"],
+                    subtitle_path=bad_srt,
+                )
+
+        store_mock.return_value.begin_run.assert_not_called()
+        renamer_mock.assert_not_called()
+
+    def test_slug_fallback_and_validation_rejects_windows_hazards(self):
+        from hms_safety import validate_slug
+
+        self.assertEqual(derive_slug_from_audio("C:\\audio\\_master.wav"), "track")
+        self.assertEqual(validate_slug("valid_slug_1"), "valid_slug_1")
+        for bad in ("", ".", "..", "a:b", "CON", "clip?"):
+            with self.assertRaises(ValueError):
+                validate_slug(bad)
+
+    def test_verify_davinci_xml_handles_empty_and_bad_timebase(self):
+        from hms_v31_patcher import verify_davinci_xml
+
+        empty_tb = self.root / "empty.xml"
+        empty_tb.write_text(
+            '<?xml version="1.0" encoding="utf-8"?><xmeml version="5"><sequence><rate><timebase/></rate></sequence></xmeml>',
+            encoding="utf-8",
+        )
+        bad_tb = self.root / "bad.xml"
+        bad_tb.write_text(
+            '<?xml version="1.0" encoding="utf-8"?><xmeml version="5"><sequence><rate><timebase>abc</timebase></rate></sequence></xmeml>',
+            encoding="utf-8",
+        )
+        self.assertFalse(verify_davinci_xml(str(empty_tb)))
+        self.assertFalse(verify_davinci_xml(str(bad_tb)))
+
+    def test_probe_media_normalizes_zero_depth_and_missing_ffprobe(self):
+        import json
+        import subprocess
+        from hms_metadata import probe_media
+
+        empty_file = self.root / "empty.wav"
+        empty_file.write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "0 bytes"):
+            probe_media(empty_file)
+
+        media = self.root / "sample.mp4"
+        media.write_bytes(b"data")
+        payload = json.dumps(
+            {
+                "format": {"duration": "5.0"},
+                "streams": [
+                    {
+                        "codec_type": "audio",
+                        "sample_rate": "48000",
+                        "channels": 2,
+                        "bits_per_sample": "0",
+                    }
+                ],
+            }
+        )
+        completed = subprocess.CompletedProcess(["ffprobe"], 0, stdout=payload, stderr="")
+        with patch("hms_metadata.subprocess.run", return_value=completed):
+            meta = probe_media(media)
+        self.assertEqual(meta["depth"], 24)
+
+        with patch("hms_metadata.subprocess.run", side_effect=FileNotFoundError):
+            with self.assertRaisesRegex(FileNotFoundError, "ffprobe"):
+                probe_media(media)
+
+    def test_cli_supports_image_only_and_subtitles_flags(self):
+        from hms_v31_patcher import build_argument_parser, dispatch_cli
+
+        args = build_argument_parser().parse_args(
+            [
+                "--audio", "master.wav",
+                "--renders", "images",
+                "--slug", "track",
+                "--include", "*.png",
+                "--image-only",
+                "--subtitles", "lyrics.srt",
+            ]
+        )
+        with patch("hms_master_gui.execute_pipeline") as pipeline:
+            self.assertTrue(dispatch_cli(args))
+
+        self.assertTrue(pipeline.call_args.kwargs["image_only"])
+        self.assertEqual(pipeline.call_args.kwargs["subtitle_path"], "lyrics.srt")
+
+    def test_gui_snapshots_form_state_on_main_thread_and_guards_null_stdout(self):
+        from hms_master_gui import HMSMasterGUI, SafeLogRedirector
+
+        class Value:
+            def __init__(self, value):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+        class Button:
+            def __init__(self):
+                self.states = []
+
+            def config(self, **kwargs):
+                self.states.append(kwargs["state"])
+
+        gui = object.__new__(HMSMasterGUI)
+        gui._bpm_estimation_pending = False
+        gui._pipeline_running = False
+        gui.audio_var = Value("master.wav")
+        gui.renders_var = Value("renders")
+        gui.output_var = Value("output")
+        gui.slug_var = Value("track")
+        gui.bpm_var = Value("128.0")
+        gui.duration_var = Value("")
+        gui.dry_run_var = Value(True)
+        gui.include_var = Value("shot1.mp4")
+        gui.exclude_var = Value("")
+        gui.image_duration_var = Value("Full song")
+        gui.run_all_btn = Button()
+        gui.step_0_btn = Button()
+        gui._action_buttons = [Button()]
+
+        with patch("hms_master_gui.threading.Thread") as thread_mock:
+            gui._start_complete_pipeline()
+            gui._start_complete_pipeline()  # Blocked while already running
+
+        thread_mock.assert_called_once()
+        passed_config = thread_mock.call_args.kwargs["args"][4]
+        self.assertIsInstance(passed_config, dict)
+        self.assertTrue(passed_config["full_song"])
+        self.assertEqual(gui._action_buttons[0].states, ["disabled"])
+
+        dummy_widget = type("Text", (), {"after": lambda self, *args: None})()
+        redirector = SafeLogRedirector(dummy_widget, None)
+        redirector.write("hello\n")
+        redirector.flush()
+
+    def test_atomic_write_text_preserves_existing_file_on_empty_write_error(self):
+        from hms_manifest import write_text_atomic
+
+        target = self.root / "keep.txt"
+        write_text_atomic(target, "original\n")
+        with self.assertRaises(OSError):
+            write_text_atomic(target, "")
+        self.assertEqual(target.read_text(encoding="utf-8"), "original\n")
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

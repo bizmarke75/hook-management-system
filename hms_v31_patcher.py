@@ -1,12 +1,18 @@
 """Command-line entry point for HMS pipeline and recovery operations."""
 
 import argparse
+import logging
 import os
+import sys
+import tempfile
 import urllib.parse
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from hms_manifest import write_text_atomic
 from hms_safety import LEGACY_MASTER_AUDIO_SUFFIX, MASTER_AUDIO_SUFFIX
+
+logger = logging.getLogger(__name__)
 
 
 def verify_davinci_xml(xml_path_str: str) -> bool:
@@ -34,7 +40,12 @@ def verify_davinci_xml(xml_path_str: str) -> bool:
         print("[ERROR] Missing <rate><timebase> node in sequence.")
         return False
 
-    fps = int(rate_node.text.strip())
+    raw_fps = (rate_node.text or "").strip()
+    try:
+        fps = int(raw_fps)
+    except ValueError:
+        print(f"[ERROR] Invalid <rate><timebase> value: '{raw_fps}'.")
+        return False
     if fps != 24:
         print(f"[ERROR] Timebase mismatch: Expected 24 fps, found {fps} fps.")
         return False
@@ -298,6 +309,11 @@ def build_argument_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="display available run snapshots",
     )
+    actions.add_argument(
+        "--selftest",
+        action="store_true",
+        help="run localized module self-tests",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -331,11 +347,26 @@ def build_argument_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="build a full-song timeline (video clips play once at natural speed and must cover the song)",
     )
+    parser.add_argument(
+        "--image-only",
+        action="store_true",
+        help="build an experimental still-image timeline from JPEG/PNG files without renaming them",
+    )
+    parser.add_argument(
+        "--subtitles",
+        metavar="SRT_PATH",
+        help="optional timed .srt subtitle file to clip and export as a sidecar",
+    )
     return parser
 
 
-def dispatch_cli(args, gui_factory=None):
+def dispatch_cli(args, gui_factory=None, selftest_runner=None):
     """Run a requested CLI operation; return False when the GUI should open."""
+    if getattr(args, "selftest", False):
+        runner = selftest_runner or run_selftest
+        if not runner():
+            raise RuntimeError("Module self-test failed.")
+        return True
     if args.dry_run and (
         args.rollback
         or args.restore
@@ -346,6 +377,8 @@ def dispatch_cli(args, gui_factory=None):
         raise ValueError(
             "--dry-run cannot be combined with rollback, restore, or verify modes."
         )
+    image_only = bool(getattr(args, "image_only", False))
+    subtitles = getattr(args, "subtitles", None)
     if (args.rollback or args.restore or args.list_runs) and (
         args.audio
         or args.renders
@@ -354,6 +387,8 @@ def dispatch_cli(args, gui_factory=None):
         or args.include_patterns
         or args.exclude_patterns
         or args.full_song
+        or image_only
+        or subtitles
     ):
         raise ValueError(
             "Rollback, restore, and list-runs cannot be combined with pipeline arguments."
@@ -365,6 +400,8 @@ def dispatch_cli(args, gui_factory=None):
         or args.include_patterns
         or args.exclude_patterns
         or args.full_song
+        or image_only
+        or subtitles
     ):
         raise ValueError("--verify cannot be combined with pipeline arguments.")
     if args.list_runs:
@@ -406,7 +443,12 @@ def dispatch_cli(args, gui_factory=None):
         from hms_master_gui import verify_pipeline_outputs
 
         verify_pipeline_outputs(
-            args.slug, args.renders, args.duration, args.output_dir
+            args.slug,
+            args.renders,
+            args.duration,
+            args.output_dir,
+            image_only=image_only,
+            include_subtitles=bool(subtitles),
         )
         return True
     if args.verify:
@@ -419,6 +461,8 @@ def dispatch_cli(args, gui_factory=None):
         or args.include_patterns
         or args.exclude_patterns
         or args.full_song
+        or image_only
+        or subtitles
     )
     if args.dry_run or cli_run_requested:
         if not args.audio or not args.renders or not args.slug:
@@ -439,15 +483,80 @@ def dispatch_cli(args, gui_factory=None):
             output_dir=args.output_dir,
             include_patterns=args.include_patterns,
             exclude_patterns=args.exclude_patterns,
+            image_only=image_only,
             full_song=args.full_song,
+            subtitle_path=subtitles,
         )
         return True
     return False
 
 
+def run_selftest() -> bool:
+    """Run isolated self-tests for XML verification and CLI argument dispatch."""
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assert verify_davinci_xml(str(root / "missing.xml")) is False
+
+            empty_tb = root / "empty_tb.xml"
+            write_text_atomic(
+                empty_tb,
+                '<?xml version="1.0" encoding="utf-8"?><xmeml version="5"><sequence><rate><timebase/></rate></sequence></xmeml>',
+            )
+            assert verify_davinci_xml(str(empty_tb)) is False
+
+            bad_tb = root / "bad_tb.xml"
+            write_text_atomic(
+                bad_tb,
+                '<?xml version="1.0" encoding="utf-8"?><xmeml version="5"><sequence><rate><timebase>abc</timebase></rate></sequence></xmeml>',
+            )
+            assert verify_davinci_xml(str(bad_tb)) is False
+
+            valid_xml = root / "valid.xml"
+            write_text_atomic(
+                valid_xml,
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<xmeml version="5"><sequence id="s1"><duration>240</duration>'
+                "<rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate>"
+                "<media><video><track><clipitem id=\"v1\"><name>shot1.mp4</name>"
+                "<start>0</start><end>240</end>"
+                '<file id="f1"><media><video><samplecharacteristics>'
+                "<width>1920</width><height>1080</height>"
+                "<rate><timebase>24</timebase></rate></samplecharacteristics></video></media></file>"
+                "<link><linkclipref>v1</linkclipref><mediatype>video</mediatype></link>"
+                "</clipitem></track></video>"
+                '<audio><track><clipitem id="a1"><name>demo_master_trimmed.wav</name>'
+                "<duration>240</duration></clipitem></track></audio></media>"
+                "</sequence></xmeml>",
+            )
+            assert verify_davinci_xml(str(valid_xml)) is True
+
+        parser = build_argument_parser()
+        parsed = parser.parse_args(
+            ["--audio", "a.wav", "--renders", "r", "--slug", "s", "--image-only", "--subtitles", "l.srt"]
+        )
+        assert parsed.image_only is True and parsed.subtitles == "l.srt"
+
+        bad_combo = parser.parse_args(["--rollback", "--image-only"])
+        try:
+            dispatch_cli(bad_combo)
+            raise AssertionError("Expected --rollback --image-only to fail")
+        except ValueError:
+            pass
+
+        print("[SELFTEST] hms_v31_patcher: PASS")
+        return True
+    except Exception as exc:
+        logger.exception("hms_v31_patcher selftest failed: %s", exc)
+        print(f"[SELFTEST] hms_v31_patcher: FAIL ({exc})")
+        return False
+
+
 if __name__ == "__main__":
     argument_parser = build_argument_parser()
     arguments = argument_parser.parse_args()
+    if arguments.selftest:
+        sys.exit(0 if run_selftest() else 1)
     try:
         handled = dispatch_cli(arguments)
     except Exception as error:

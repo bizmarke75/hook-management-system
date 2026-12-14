@@ -1,10 +1,42 @@
 """Persistent run manifests and rename-map tracking for HMS."""
 
 import json
+import logging
+import os
 import shutil
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+
+def write_text_atomic(
+    path: str | Path,
+    content: str,
+    encoding: str = "utf-8",
+    allow_empty: bool = False,
+) -> Path:
+    """Atomically write text to a sibling temp file, fsync, verify size, and replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding=encoding, dir=target.parent, delete=False, suffix=".tmp"
+        ) as handle:
+            temp_path = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if not allow_empty and temp_path.stat().st_size <= 0:
+            raise OSError(f"Atomic write produced a 0-byte file: {target}")
+        os.replace(temp_path, target)
+    except Exception:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+        raise
+    return target
 
 
 class ManifestStore:
@@ -31,20 +63,9 @@ class ManifestStore:
 
     @staticmethod
     def write_json_atomic(path: Path, data: dict | list) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                "w", encoding="utf-8", dir=path.parent, delete=False, suffix=".tmp"
-            ) as handle:
-                temp_path = Path(handle.name)
-                json.dump(data, handle, indent=2, ensure_ascii=False)
-                handle.write("\n")
-            temp_path.replace(path)
-        except Exception:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
-            raise
+        """Atomically write formatted JSON with fsync and zero-byte verification."""
+        serialized = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+        write_text_atomic(path, serialized, encoding="utf-8", allow_empty=False)
 
     def _manifest_path(self, run_id: str) -> Path:
         if (
@@ -178,3 +199,61 @@ class ManifestStore:
         if error:
             manifest["error"] = error
         self._save_manifest(manifest)
+
+
+def run_selftest() -> bool:
+    """Run isolated self-tests for atomic writes and ManifestStore operations."""
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sample_txt = root / "nested" / "sample.txt"
+            write_text_atomic(sample_txt, "ok\n")
+            assert sample_txt.read_text(encoding="utf-8") == "ok\n"
+
+            try:
+                write_text_atomic(root / "empty.txt", "")
+                raise AssertionError("Expected empty write to fail when allow_empty=False")
+            except OSError:
+                assert not (root / "empty.txt").exists()
+
+            store = ManifestStore(root_dir=root)
+            run_id, _ = store.reserve_run_dir()
+            assert run_id == "run_001"
+            store.create_run(run_id, {"schema_version": 1, "status": "running", "slug": "demo"})
+            store.set_rename_map(
+                run_id,
+                [{"original": "clip_a.mp4", "new": "shot1.mp4"}],
+                state="completed",
+            )
+            store.finish_run(run_id, "completed", marker_count=12)
+            runs = store.list_runs()
+            assert len(runs) == 1 and runs[0]["marker_count"] == 12
+
+            for bad_id in ("../run_001", "bad", "run_abc"):
+                try:
+                    store._manifest_path(bad_id)
+                    raise AssertionError(f"Expected invalid run ID {bad_id!r} to raise")
+                except ValueError:
+                    pass
+
+            store.discard_run(run_id)
+            assert store.list_runs() == []
+        print("[SELFTEST] hms_manifest: PASS")
+        return True
+    except Exception as exc:
+        logger.exception("hms_manifest selftest failed: %s", exc)
+        print(f"[SELFTEST] hms_manifest: FAIL ({exc})")
+        return False
+
+
+if __name__ == "__main__":
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description="HMS manifest store utilities")
+    parser.add_argument(
+        "--selftest", action="store_true", help="Run localized module self-tests"
+    )
+    parsed_args = parser.parse_args()
+    if parsed_args.selftest:
+        sys.exit(0 if run_selftest() else 1)
