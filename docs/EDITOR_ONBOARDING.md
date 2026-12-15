@@ -1,8 +1,6 @@
-# HMS Editor / Operator Onboarding
+# HMS Editor / Operator Onboarding (v3.17)
 
-> **Experimental testing only:** Image-only lyric/comic-book timelines, full-song video timelines, and SRT sidecars are early test features in HMS v3.16. Do not rely on them for production delivery; keep backups and verify generated output in Resolve.
-
-This guide is for new operators and editors working with the HMS pipeline for the first time: prepare media, run HMS safely, confirm the generated timeline, and know how to recover.
+This guide is for new operators and editors working with the **Hook Management System (HMS v3.17)** hook-video pipeline for the first time: prepare media, run HMS safely in the **337 West Web-DAW Console**, confirm the generated timeline, and know how to recover.
 
 ## 1. Prerequisites
 
@@ -27,18 +25,17 @@ python -m pip install --upgrade pip setuptools wheel
 pip install -r requirements.txt
 ```
 
-3. Launch the HMS GUI:
+3. Launch the HMS 337 West Web-DAW Console (or pass `--tk` for the classic Tkinter fallback):
 
 ```powershell
 python hms_master_gui.py
 ```
 
-4. Pick the master audio file and render directory. Choose **Standard Hook Video** for clips or **Image-only Lyric Video** for a JPEG/PNG slideshow.
-5. Select the intended files in the picker that opens; use **Choose Files** to revise the selection. Choose hook or full-song length. Full-song video mode plays selected clips once at natural speed; make sure your shots cover the song, adding more files if needed. Still images are distributed across the duration. Add excludes only if needed.
-6. Optionally enable **Include SRT subtitles** and choose a timed `.srt` file; import the generated subtitle sidecar into Resolve separately.
-7. Set `--output-dir` or the GUI output folder if you are not writing to the default `output/` path.
-8. Start with **Dry Run** enabled.
-9. Review the planned selection and order. If correct, disable **Dry Run** and run the pipeline again to write outputs.
+4. Click **Browse Audio** to choose the master audio file (`.wav`, `.flac`, `.mp3`, `.ogg`) and wait for **Target BPM** auto-estimation to finish.
+5. Click **Browse Folder** for **Renders Dir**, then select the intended video clips in the picker that opens (use **Choose Files** to revise the selection). Add **Exclude Clips** only if needed.
+6. Set **Output Dir** (or pass `--output-dir`) if you are not writing to the default `output/` path.
+7. Start with **DRY RUN** enabled.
+8. Review the planned selection and order in the Diagnostic Stream. If correct, disable **DRY RUN** and run the pipeline again to write outputs. *(Experimental full-song, image-only, and SRT modes are CLI-only and intentionally hidden from the desktop GUI.)*
 
 ## 3. Safe execution habits
 
@@ -74,7 +71,7 @@ After HMS finishes:
 
 ## 6. Recovery and rollback
 
-If a run needs to be undone, use the GUI's **ROLLBACK LAST RUN** / **RESTORE RUN...** controls or the CLI:
+If a run needs to be undone, use the console's **ROLLBACK LAST**, **LIST RUNS**, or **RESTORE RUN** controls (which open the in-app Snapshot History modal) or the CLI:
 
 ```powershell
 python hms_v31_patcher.py --rollback

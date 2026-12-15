@@ -1,16 +1,18 @@
 """
 Hook Management System (HMS) - Executable Compiler
-Version: 3.16 EXPERIMENTAL | 337 West Productions
+Version: 3.17 | 337 West Productions
 """
+import argparse
 import subprocess
 import sys
 from pathlib import Path
 
 
-def build():
-    print("[BUILD] Compiling HMS Master GUI v3.16 EXPERIMENTAL...")
+def build() -> None:
+    """Compile the HMS PyInstaller --onedir Windows executable."""
+    print("[BUILD] Compiling HMS Master GUI v3.17...")
     spec_file = Path("hms_master_gui.spec")
-    
+
     if not spec_file.exists():
         print(f"[ERROR] Specification file not found: {spec_file.resolve()}")
         sys.exit(1)
@@ -21,7 +23,7 @@ def build():
         "PyInstaller",
         "--clean",
         "--noconfirm",
-        str(spec_file)
+        str(spec_file),
     ]
 
     try:
@@ -32,5 +34,30 @@ def build():
         sys.exit(e.returncode)
 
 
+def run_selftest() -> bool:
+    """Verify build specification and required UI/icon assets exist."""
+    root = Path(__file__).resolve().parent
+    required = [
+        root / "hms_master_gui.spec",
+        root / "hms_web_ui.html",
+        root / "337west_icon.ico",
+    ]
+    missing = [str(p.name) for p in required if not p.is_file() or p.stat().st_size <= 0]
+    if missing:
+        print(f"[SELFTEST] build_exe: FAIL (missing assets: {', '.join(missing)})")
+        return False
+    print("[SELFTEST] build_exe: PASS")
+    return True
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="HMS executable compiler")
+    parser.add_argument(
+        "--selftest",
+        action="store_true",
+        help="Run localized module self-tests",
+    )
+    args = parser.parse_args()
+    if args.selftest:
+        sys.exit(0 if run_selftest() else 1)
     build()

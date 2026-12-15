@@ -1,6 +1,6 @@
 @echo off
 setlocal
-echo Building HMS v3.16 EXPERIMENTAL...
+echo Building HMS v3.17...
 python build_exe.py
 if errorlevel 1 (
     echo [ERROR] Build failed.

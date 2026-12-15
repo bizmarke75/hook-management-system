@@ -35,7 +35,15 @@ jobs:
       - name: Audit Runtime Environment
         shell: powershell
         run: |
-          python -c "import soundfile, librosa, scipy, numpy, tkinter; print('[SUCCESS] HMS runtime dependencies loaded cleanly.')"
+          python -c "import soundfile, librosa, scipy, numpy, tkinter, webview; print('[SUCCESS] HMS runtime dependencies loaded cleanly.')"
+
+      - name: Run Module Self-Tests
+        shell: powershell
+        run: |
+          foreach ($m in @('hms_manifest.py','hms_safety.py','hms_metadata.py','hms_v31_patcher.py','hms_master_gui.py','hms_web_gui.py','build_exe.py')) {
+            python $m --selftest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Run Regression Tests
         shell: powershell

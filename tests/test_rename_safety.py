@@ -1267,6 +1267,10 @@ class AuditAndSafetyRegressionTests(unittest.TestCase):
         from hms_safety import validate_slug
 
         self.assertEqual(derive_slug_from_audio("C:\\audio\\_master.wav"), "track")
+        self.assertEqual(
+            derive_slug_from_audio("C:\\audio\\MONSTERv2_Stems_clean_MASTER_MIX.wav"),
+            "monsterv2_stems_clean",
+        )
         self.assertEqual(validate_slug("valid_slug_1"), "valid_slug_1")
         for bad in ("", ".", "..", "a:b", "CON", "clip?"):
             with self.assertRaises(ValueError):
@@ -1399,6 +1403,123 @@ class AuditAndSafetyRegressionTests(unittest.TestCase):
             write_text_atomic(target, "")
         self.assertEqual(target.read_text(encoding="utf-8"), "original\n")
         self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+
+class WebDawGuiTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name).resolve()
+
+    def tearDown(self):
+        set_dry_run(False)
+        self.temp_dir.cleanup()
+
+    def test_web_ui_html_exists_and_contains_dark_console_hooks(self):
+        from hms_web_gui import WEB_UI_FILENAME, resolve_asset_path
+
+        html_path = resolve_asset_path(WEB_UI_FILENAME)
+        self.assertIsNotNone(html_path)
+        html = html_path.read_text(encoding="utf-8")
+        self.assertIn("color-scheme: dark;", html)
+        self.assertIn("337 WEST // HOOK MANAGEMENT SYSTEM", html)
+        self.assertIn('id="targetBpm"', html)
+        self.assertIn('id="durationSeconds"', html)
+        self.assertIn("window.pywebview", html)
+        # Experimental full-song, image-only, and SRT controls are hidden from the GUI.
+        self.assertNotIn('id="mediaMode"', html)
+        self.assertNotIn('id="durationMode"', html)
+        self.assertNotIn('id="includeSubtitles"', html)
+        self.assertNotIn("EXPERIMENTAL", html)
+
+    def test_web_bridge_initial_state_and_log_polling(self):
+        from hms_web_gui import HMSWebBridge, WebLogCapture
+
+        capture = WebLogCapture()
+        out_dir = self.root / "output"
+        bridge = HMSWebBridge(
+            dry_run=True,
+            output_dir=out_dir,
+            root_dir=self.root,
+            log_capture=capture,
+        )
+        init = bridge.get_initial_state()
+        self.assertTrue(init["dry_run"])
+        self.assertEqual(init["output_dir"], str(out_dir))
+        self.assertTrue(init["icon_data_url"].startswith("data:image/x-icon;base64,"))
+
+        capture.append("[INFO] ready\n")
+        polled = bridge.poll_state(0)
+        self.assertEqual(polled["logs"], ["[INFO] ready\n"])
+        self.assertEqual(polled["next_cursor"], 1)
+        self.assertEqual(bridge.poll_state(1)["logs"], [])
+
+    def test_web_bridge_bpm_estimation_and_stale_generation_guard(self):
+        from hms_web_gui import HMSWebBridge
+
+        bridge = HMSWebBridge(root_dir=self.root)
+        first_audio = self.root / "song_one.wav"
+        second_audio = self.root / "song_two.wav"
+        first_audio.write_bytes(b"wav1")
+        second_audio.write_bytes(b"wav2")
+
+        bridge._audio_selection_generation = 2
+        bridge._selected_audio_path = str(second_audio.resolve())
+        bridge._bpm_pending = True
+        with patch("hms_master_gui.estimate_audio_bpm", return_value=142.5):
+            bridge._estimate_bpm_worker(str(first_audio), 1)
+        self.assertTrue(bridge._bpm_pending)
+        self.assertEqual(bridge._bpm_applied_generation, 0)
+
+        with patch("hms_master_gui.estimate_audio_bpm", return_value=128.25):
+            bridge._estimate_bpm_worker(str(second_audio), 2)
+        state = bridge.poll_state(0)
+        self.assertFalse(state["bpm_pending"])
+        self.assertEqual(state["bpm_applied_generation"], 2)
+        self.assertEqual(state["estimated_bpm"], "128.25")
+
+    def test_web_bridge_choose_render_clips_rejects_outside_files(self):
+        from hms_web_gui import HMSWebBridge
+
+        renders = self.root / "renders"
+        other = self.root / "other"
+        renders.mkdir()
+        other.mkdir()
+        valid_clip = renders / "shot_a.mp4"
+        outside_clip = other / "shot_b.mp4"
+        valid_clip.write_bytes(b"vid")
+        outside_clip.write_bytes(b"vid")
+
+        bridge = HMSWebBridge(root_dir=self.root)
+        fake_window = type(
+            "FakeWindow",
+            (),
+            {"create_file_dialog": lambda self, *a, **kw: (str(outside_clip),)},
+        )()
+        bridge.attach_window(fake_window)
+        rejected = bridge.choose_render_clips(str(renders), "Standard Hook Video")
+        self.assertFalse(rejected["ok"])
+
+        fake_window_ok = type(
+            "FakeWindow",
+            (),
+            {"create_file_dialog": lambda self, *a, **kw: (str(valid_clip),)},
+        )()
+        bridge.attach_window(fake_window_ok)
+        accepted = bridge.choose_render_clips(str(renders), "Standard Hook Video")
+        self.assertTrue(accepted["ok"])
+        self.assertEqual(accepted["include_patterns"], "shot_a.mp4")
+
+    def test_cli_tk_flag_parses_and_rejects_headless_actions(self):
+        from hms_v31_patcher import build_argument_parser, dispatch_cli
+
+        parser = build_argument_parser()
+        args = parser.parse_args(["--tk", "--dry-run"])
+        self.assertTrue(args.tk)
+        self.assertFalse(dispatch_cli(args, gui_factory=object))
+
+        bad_args = parser.parse_args(["--tk", "--rollback"])
+        with self.assertRaises(ValueError):
+            dispatch_cli(bad_args)
 
 
 if __name__ == "__main__":

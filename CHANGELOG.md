@@ -2,9 +2,33 @@
 
 All notable changes to the Hook Management System (HMS) project will be documented in this file.
 
-## [Unreleased]
+## [v3.17] - 2026-12-14
 
-> Experimental testing only.
+### Added
+- Add the **337 West Web-DAW Console** (`hms_web_gui.py` + `hms_web_ui.html`) built on PyWebView with responsive dark styling, `337west_icon.ico` window/header branding, live status LED, `Open` output folder button, in-app Rollback Snapshot History modal, and color-coded Diagnostic Stream.
+- Add `--tk` CLI flag (and automatic fallback when `pywebview` is absent) to launch the classic Tkinter GUI.
+- Add `AGENTS.md` engineering ruleset (matching `hms-stem-cleaner` standards) and mandatory `--selftest` drivers across all HMS modules (`hms_manifest.py`, `hms_safety.py`, `hms_metadata.py`, `hms_v31_patcher.py`, `hms_master_gui.py`, `hms_web_gui.py`, `build_exe.py`), wired into GitHub Actions CI.
+- Add CLI flags `--image-only` and `--subtitles` alongside `--full-song` for headless backend access.
+- Add regression tests for end-of-track RMS clamping, 30fps/60fps FCP 7 XML `<clipitem><out>` timebase alignment, interrupted rollback resumption, clip-before-output restore safety, atomic zero-byte protection, `probe_media` hardening, and `HMSWebBridge`.
+
+### Changed
+- Streamline both the Web-DAW Console and `--tk` GUI to focus exclusively on **Hook Videos**, hiding experimental full-song, image-only, and SRT controls from the GUI while retaining them in the backend/CLI.
+- Strip `_master_mix` alongside `_master`, `_master_audio`, `_master_trimmed`, and `_trimmed` when deriving track slugs, falling back to `"track"` for empty/non-ASCII stems.
+- Relax `numpy` dependency constraint to `>=1.23.5,<3.0.0` (compatible with Python 3.11 CI and Python 3.13/3.14 local environments), add `pywebview>=5.0.0`, and wire `337west_icon.ico` + `hms_web_ui.html` into PyInstaller and wheel packaging.
+- Update application labels, installer defaults, README, SOP runbook, and onboarding docs to HMS v3.17.
+
+### Fixed
+- Clamp Step 0 RMS hook windows against native SoundFile frames (and re-validate full-song duration) so end-of-track hooks never trigger Step 2 short-reads after Step 1 clip renaming.
+- Enforce atomic zero-byte-protected writes (`flush` + `os.fsync` + size verification + `os.replace`) for `.json`, `.txt`, `.srt`, `.xml`, and `.wav` outputs, replacing the hardcoded `< 1.0 MB` WAV check with exact PCM byte validation.
+- Fix FCP 7 XML `<clipitem><out>` to match `<clipitem>`'s 24fps timebase for non-24fps source video clips while keeping `<file><duration>` in source FPS.
+- Fix `RollbackStore` interrupted-restore (`status == "restoring"`) false collisions and reorder `restore_run` to rename clips before overwriting/unlinking `output/`.
+- Snapshot Tkinter form variables on the main thread before spawning worker threads, lock concurrent step/recovery controls during active runs, and guard `SafeLogRedirector` against `None` stdout/stderr.
+- Reject unsupported `.m4a` containers and malformed `.srt` files before creating a rollback run or renaming clips, harden `validate_slug` against traversal/Windows-illegal names, harden `probe_media` (`depth > 0`, 30s timeout, clear missing-`ffprobe` error), and prevent `verify_davinci_xml` crashes on malformed `<timebase>`.
+- Pass `private_mode=False, storage_path=...` to `webview.start(...)` so WebView2 exits cleanly without temp-folder deletion warnings.
+
+## [v3.16-experimental.2] - 2026-11-04
+
+> Experimental testing release.
 
 ### Added
 - Add full-song video timelines that play selected clips once at natural speed, trim the last clip at the song end, and require enough footage to cover the audio.

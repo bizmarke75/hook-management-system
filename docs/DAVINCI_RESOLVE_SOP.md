@@ -1,14 +1,12 @@
 # 337 West Productions — HMS Operator Runbook
 
 **Document ID:** SOP-HMS-001
-**Project:** Hook Management System (HMS) v3.16 Experimental
+**Project:** Hook Management System (HMS) v3.17
 **Target Platform:** DaVinci Resolve Free (v18.x / v19.x+) on Windows 10/11
 **Interchange Format:** Apple Final Cut Pro 7 XML (`xmeml v5`)
-**Timeline Standard:** Source-derived resolution | 24.0 fps | 40.000s hook by default; full-song timelines may use the full source-audio duration
+**Timeline Standard:** Source-derived resolution | 24.0 fps | 40.000s hook by default (configurable Hook Length)
 
-This runbook covers the daily production workflow: set up the project, run HMS, verify the generated sequence, import it into DaVinci Resolve, and recover or correct a failed run. It keeps the final delivery/export settings in the same guide so operators can move seamlessly from generation to final export.
-
-> **VERY EXPERIMENTAL — TESTING ONLY:** The image-only lyric/comic-video, full-song video, and SRT workflows are not production-ready. Back up source media, inspect generated timelines, and import subtitle sidecars separately.
+This runbook covers the daily hook-video production workflow: set up the project, run HMS, verify the generated sequence, import it into DaVinci Resolve, and recover or correct a failed run. It keeps the final delivery/export settings in the same guide so operators can move seamlessly from generation to final export.
 
 ---
 
@@ -26,54 +24,49 @@ This runbook covers the daily production workflow: set up the project, run HMS, 
 Before opening Resolve, confirm that HMS generated the expected files in the selected output folder:
 
 - `<slug>_davinci_timeline.xml` — Final Cut Pro 7 interchange XML (`xmeml` v5), imported into Resolve as a timeline
-- `<slug>_master_trimmed.wav` — 24-bit PCM WAV for the selected hook or full-song duration
+- `<slug>_master_trimmed.wav` — 24-bit PCM WAV trimmed to the selected hook window (written atomically with PCM byte verification)
 - `<slug>_thebeats.txt` — transient beat timestamps
-- `shot1` through `shotN` — the final ordered video renders, retaining their source extensions; image-only mode references selected stills without renaming them
-- `<slug>_subtitles.srt` — optional timed captions, imported into Resolve separately from the XML
+- `<slug>_hooktimestamp.txt` — hook window start, end, and duration
+- `shot1` through `shotN` — the final ordered video renders, retaining their source extensions
 
-If a custom **Output Dir** is chosen in the HMS GUI or passed via `--output-dir`, use that folder instead of the default `output/` location for the timeline, trimmed master WAV, and beat files. Selecting a new master WAV estimates its BPM into the GUI's **Target BPM** field; verify or adjust the estimate as needed. When HMS derives the slug, it removes recognized trailing master/trimmed suffixes from the source filename to avoid duplicated master-name segments in outputs.
+If a custom **Output Dir** is chosen in the HMS GUI or passed via `--output-dir`, use that folder instead of the default `output/` location for the timeline, trimmed master WAV, and beat files. Selecting a new master audio track (`.wav`, `.flac`, `.mp3`, `.ogg`) estimates its BPM into the GUI's **Target BPM** field; verify or adjust the estimate as needed. When HMS derives the slug, it removes recognized trailing suffixes (`_master`, `_master_audio`, `_master_trimmed`, `_master_mix`, `_trimmed`) to avoid duplicated master-name segments in outputs.
 
 ### Project and file safety checks
 
 - Choose the intended video clips from the file picker after selecting the render directory, or use **Choose Files** to revise the selection.
-- **Experimental testing only:** for an image-only lyric/comic-book timeline, select **Image-only Lyric Video** and choose JPEG/PNG stills; their selected order is used and source images are not renamed.
-- Choose **Hook** or **Full song** for the timeline. Full-song mode starts at the beginning and uses the complete source audio, up to 600 seconds. For video clips, selected shots play once at natural speed in order; the final clip is trimmed to the song end. If the selected footage is too short, HMS stops before renaming anything and asks for more shots/files. For still images, HMS distributes the images across the timeline.
-- Optional: enable **Include SRT subtitles** and select a timed SubRip `.srt` file. HMS clips/retimes cues for a hook or keeps full-song timing.
-- Confirm the include list is not blank; HMS blocks blank include patterns before generating or renaming output.
+- Confirm **Include Clips** is not blank; HMS blocks blank include patterns before generating or renaming output.
 - Use `--exclude` or **Exclude Clips** for optional filename patterns that should be skipped.
-- Use **DRY RUN** or `--dry-run` before a production run when you are validating selection or ordering.
+- Use **DRY RUN** or `--dry-run` before a production run when validating clip selection or ordering.
 
 ---
 
 ## 2. Run HMS safely
 
-### GUI workflow
+### GUI workflow (337 West Web-DAW Console)
 
-1. Open `hms_master_gui.py`.
-2. Select the master audio file and render directory.
-3. Set the output folder if needed.
-4. Choose **Standard Hook Video** for video renders, or **Image-only Lyric Video** for a still-image sequence. Select the intended files in the picker that opens after choosing the renders directory; use **Choose Files** to revise the selection.
-5. Add optional exclude patterns if some selected clips should be ignored.
-6. Choose **Hook** or **Full song**. Full-song video mode uses each selected clip once at natural speed and requires enough footage to cover the audio; add more shots/files if HMS reports insufficient duration. For still-image timelines, selected images are distributed across the chosen duration. If subtitles are desired, enable **Include SRT subtitles** and select a timed `.srt` file.
-7. Run with **Dry Run** enabled to preview the planned operations; review the log and selection.
-8. When the preview is correct, disable **Dry Run**, run again, and review the log output.
+1. Launch `python hms_master_gui.py` (or `hms`; pass `--tk` to use the classic Tkinter fallback).
+2. Click **Browse Audio** to select the master audio file (`.wav`, `.flac`, `.mp3`, `.ogg`) and wait for automatic **Target BPM** estimation to finish.
+3. Click **Browse Folder** for **Renders Dir** and select the intended video clips in the file picker (or click **Choose Files** anytime to adjust the selection).
+4. Set **Output Dir** if needed (click **Open** to jump straight to the output folder in Explorer).
+5. Add optional **Exclude Clips** patterns if some files should be skipped, and verify **Track Slug**, **Target BPM**, and **Hook Length (s)**.
+6. Enable **DRY RUN** and click **RUN COMPLETE HOOK PIPELINE (STEPS 0 → 4)** to preview planned renames and outputs in the Diagnostic Stream.
+7. When the preview looks right, turn off **DRY RUN**, run the pipeline again, and review the log output.
 
 ### CLI workflow
 
 ```powershell
 python hms_v31_patcher.py --dry-run --audio "C:\audio\track.wav" --renders "C:\renders" --slug track --include "shot_2a*" --include "shot_2b*" --exclude "*_final*" --output-dir "D:\HMS\output"
 python hms_v31_patcher.py --audio "C:\audio\track.wav" --renders "C:\renders" --slug track --include "shot_2a*" --include "shot_2b*" --output-dir "D:\HMS\output"
-python hms_v31_patcher.py --audio "C:\audio\track.wav" --renders "C:\renders" --slug track --include "*.mp4" --full-song
 python hms_v31_patcher.py --verify-only --slug track --renders "C:\renders" --output-dir "D:\HMS\output"
 ```
 
 Important notes:
 
 - Exact filenames are processed in the order entered.
-- `--full-song` uses the full audio duration. For video clips, selected footage must cover the song; clips play once at natural speed and the final clip is trimmed at the song end.
 - Unmatched files are left untouched.
 - The dry-run guard applies to individual steps as well as the full pipeline.
-- `--verify-only` checks output integrity without rewriting files.
+- `--verify-only` checks output integrity and cross-checks `_hooktimestamp.txt` against XML sequence duration without rewriting files.
+- Experimental whole-song / still-image / SRT options (`--full-song`, `--image-only`, `--subtitles`) remain available via CLI for testing only and are intentionally hidden from the desktop GUI.
 
 ---
 
@@ -137,10 +130,9 @@ Then click **OK**.
 
 Use the Edit page and confirm all of the following:
 
-- [ ] Standard hook timeline ruler ends at `00:00:40:00` (960 frames), or at the selected full-song duration
+- [ ] Hook timeline ruler ends at `00:00:40:00` (960 frames), or at your configured Hook Length
 - [ ] Audio begins at frame 0 and matches the trimmed master WAV
 - [ ] Trimmed master audio sits on A1; embedded render audio is muted and no shot-audio clips appear on A2
-- [ ] If an SRT sidecar was generated, import it into Resolve as a separate subtitle track and confirm cue timing
 - [ ] Shots appear in order from `shot1` to `shotN` with no black filler gaps
 - [ ] Blue marker pins span the full hook window and align with transient peaks
 - [ ] Sequence name and revision metadata are visible in the XML root and clip metadata
@@ -175,14 +167,14 @@ The current tag-triggered GitHub Actions workflow runs repository regression tes
 
 Before creating a release tag, close these validation gaps against the exact candidate commit and artifacts:
 
-- Run `python -m unittest discover -s tests -v` and record the outcome.
-- On a clean Windows environment, launch the packaged EXE and smoke-test the CLI/GUI paths, including dry run and verify-only.
-- Install and import the built wheel; inspect the portable ZIP and installer contents and confirm version labels match the tag.
+- Run all module self-tests (`python <module>.py --selftest` for `hms_manifest.py`, `hms_safety.py`, `hms_metadata.py`, `hms_v31_patcher.py`, `hms_master_gui.py`, `hms_web_gui.py`, `build_exe.py`) and `python -m unittest discover -s tests -v`.
+- On a clean Windows environment, launch the packaged EXE (Web-DAW Console and `--tk` fallback) and smoke-test dry run and verify-only.
+- Install and import the built wheel; inspect the portable ZIP and installer contents and confirm version labels match the `v3.17` tag.
 - Exercise include/exclude ordering and a custom output directory with representative media.
 - Complete a restore drill using a disposable run with both pre-existing output files and renamed clips; confirm the restore returns each item to its prior state.
 - Keep the working-directory `rollback/` folder available for recovery, but exclude it from source and release artifacts; test recovery when a backup or destination is missing or occupied. The app restore covers run outputs and clip renames; it is not a documented rollback mechanism for published installers or releases.
 - Import the generated XML and relink media in the current production Resolve version before release approval.
 
-These are release gates for a packaged HMS build, not claims that all of them have passed for v3.16. The v3.16 still-image and subtitle workflows have only been exercised with generated test media, not in DaVinci Resolve. The last manual Resolve validation note is for the FCP 7 XML import workflow in HMS v3.12.
+These are release gates for a packaged HMS v3.17 build. The last manual Resolve import validation note is for HMS v3.12; re-confirm Resolve import against v3.17 before treating a tag as production-ready.
 
 ---

@@ -357,6 +357,11 @@ def build_argument_parser() -> argparse.ArgumentParser:
         metavar="SRT_PATH",
         help="optional timed .srt subtitle file to clip and export as a sidecar",
     )
+    parser.add_argument(
+        "--tk",
+        action="store_true",
+        help="launch the classic Tkinter GUI instead of the 337 West Web-DAW console",
+    )
     return parser
 
 
@@ -379,6 +384,11 @@ def dispatch_cli(args, gui_factory=None, selftest_runner=None):
         )
     image_only = bool(getattr(args, "image_only", False))
     subtitles = getattr(args, "subtitles", None)
+    use_tk = bool(getattr(args, "tk", False))
+    if use_tk and (args.rollback or args.restore or args.list_runs or args.verify_only):
+        raise ValueError(
+            "--tk cannot be combined with rollback, restore, list-runs, or verify-only."
+        )
     if (args.rollback or args.restore or args.list_runs) and (
         args.audio
         or args.renders

@@ -1,7 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = []
+datas = [
+    ('hms_web_ui.html', '.'),
+    ('337west_icon.ico', '.'),
+]
 binaries = []
 hiddenimports = [
     'soundfile',
@@ -14,13 +17,15 @@ hiddenimports = [
     'numpy',
     'lazy_loader',
     'tkinter',
+    'webview',
     'hms_safety',
     'hms_manifest',
     'hms_metadata',
     'hms_v31_patcher',
+    'hms_web_gui',
 ]
 
-for pkg in ['soundfile', 'librosa']:
+for pkg in ['soundfile', 'librosa', 'webview']:
     try:
         d, b, h = collect_all(pkg)
         datas += d

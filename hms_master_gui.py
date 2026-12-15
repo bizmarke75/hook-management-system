@@ -1,7 +1,7 @@
 """
-337 West Productions - Hook Management System (HMS) v3.16 Experimental
+337 West Productions - Hook Management System (HMS) v3.17
 Module: hms_master_gui.py
-Architecture: Tkinter Dark UI | SoundFile 24-bit Trimmer | Librosa Beat Tracker
+Architecture: PyWebView 337 West Web-DAW + Tkinter Fallback | SoundFile 24-bit Trimmer | Librosa Beat Tracker
 Target: DaVinci Resolve Free 24fps FCP 7 XML (xmeml v5) Interchange
 Standard: modular-python-builder
 """
@@ -254,7 +254,7 @@ def write_srt_sidecar(
 def derive_slug_from_audio(audio_path: str | Path) -> str:
     """Derive a safe filename slug from an audio path, falling back to 'track'."""
     stem = Path(audio_path).stem
-    for suffix in ("_master_trimmed", "_master_audio", "_trimmed", "_master"):
+    for suffix in ("_master_trimmed", "_master_audio", "_master_mix", "_trimmed", "_master"):
         if stem.casefold().endswith(suffix):
             stem = stem[: -len(suffix)]
             break
@@ -1317,9 +1317,15 @@ class HMSMasterGUI(tk.Tk):
         self._audio_selection_generation = 0
         self._bpm_estimation_pending = False
         self._pipeline_running = False
-        self.title("HMS v3.16 EXPERIMENTAL - 337 West Productions")
-        self.geometry("960x780")
-        self.minsize(800, 600)
+        self.title("HMS v3.17 - 337 West Productions")
+        self.geometry("960x740")
+        self.minsize(800, 580)
+        icon_candidate = Path(__file__).resolve().parent / "337west_icon.ico"
+        if icon_candidate.is_file():
+            try:
+                self.iconbitmap(default=str(icon_candidate))
+            except tk.TclError:
+                pass
 
         self.bg_color = "#1e1e1e"
         self.panel_color = "#252526"
@@ -1335,8 +1341,7 @@ class HMSMasterGUI(tk.Tk):
             sys.stdout = SafeLogRedirector(self.console_text, sys.__stdout__)
             sys.stderr = SafeLogRedirector(self.console_text, sys.__stderr__)
 
-        print("[WARNING] HMS v3.16 EXPERIMENTAL TEST BUILD - test only; not production-ready.")
-        print("[INFO] Environment: 24.0 fps | 1080p | 40.000s timeline standard.")
+        print("[INFO] HMS v3.17 Hook Video Console ready (24.0 fps | 1080p | 40.000s timeline standard).")
 
     def _setup_styles(self):
         style = ttk.Style(self)
@@ -1346,7 +1351,7 @@ class HMSMasterGUI(tk.Tk):
         style.configure("Header.TLabel", font=("Consolas", 12, "bold"), foreground=self.accent_color)
 
     def _create_widgets(self):
-        header = ttk.Label(self, text="HMS v3.16 EXPERIMENTAL :: TESTING ONLY", style="Header.TLabel")
+        header = ttk.Label(self, text="HMS v3.17 :: HOOK VIDEO CONSOLE", style="Header.TLabel")
         header.pack(pady=(12, 6))
 
         param_frame = tk.LabelFrame(self, text=" Project Configuration ", bg=self.bg_color, fg=self.accent_color, font=("Consolas", 10, "bold"))
@@ -1418,50 +1423,13 @@ class HMSMasterGUI(tk.Tk):
             font=("Consolas", 8),
         ).grid(row=4, column=2, sticky="w", padx=6, pady=4)
 
-        workflow_frame = tk.Frame(param_frame, bg=self.bg_color)
-        workflow_frame.grid(row=5, column=0, columnspan=3, sticky="w", padx=8, pady=4)
-        tk.Label(
-            workflow_frame, text="Workflow:", bg=self.bg_color, fg=self.fg_color,
-            font=("Consolas", 9),
-        ).pack(side="left")
         self.media_mode_var = tk.StringVar(value="Standard Hook Video")
-        tk.OptionMenu(
-            workflow_frame,
-            self.media_mode_var,
-            "Standard Hook Video",
-            "Image-only Lyric Video",
-        ).pack(side="left", padx=(4, 12))
-        tk.Label(
-            workflow_frame, text="Timeline duration:", bg=self.bg_color, fg=self.fg_color,
-            font=("Consolas", 9),
-        ).pack(side="left")
         self.image_duration_var = tk.StringVar(value="Hook")
-        tk.OptionMenu(
-            workflow_frame,
-            self.image_duration_var,
-            "Hook",
-            "Full song",
-        ).pack(side="left", padx=(4, 12))
         self.subtitles_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(
-            workflow_frame,
-            text="Include SRT subtitles",
-            variable=self.subtitles_var,
-            bg=self.bg_color,
-            fg=self.fg_color,
-            selectcolor=self.panel_color,
-        ).pack(side="left")
-        tk.Button(
-            workflow_frame,
-            text="Choose SRT",
-            command=self._browse_subtitles,
-            bg=self.btn_bg,
-            fg=self.fg_color,
-        ).pack(side="left", padx=6)
         self.subtitle_var = tk.StringVar(value="")
 
         meta_subframe = tk.Frame(param_frame, bg=self.bg_color)
-        meta_subframe.grid(row=6, column=0, columnspan=3, sticky="w", padx=8, pady=6)
+        meta_subframe.grid(row=5, column=0, columnspan=3, sticky="w", padx=8, pady=6)
 
         tk.Label(meta_subframe, text="Track Slug:", bg=self.bg_color, fg=self.fg_color, font=("Consolas", 9)).pack(side="left")
         self.slug_var = tk.StringVar(value="paper_dolls")
@@ -2178,6 +2146,18 @@ def run_selftest() -> bool:
 
 def main():
     arguments = cli_bootstrap()
+    if not getattr(arguments, "tk", False):
+        try:
+            from hms_web_gui import launch_web_gui
+
+            launch_web_gui(
+                dry_run=arguments.dry_run,
+                output_dir=arguments.output_dir,
+            )
+            return
+        except (ImportError, FileNotFoundError) as exc:
+            logger.warning("Web-DAW GUI unavailable (%s); falling back to Tkinter GUI.", exc)
+            print(f"[WARN] Web-DAW GUI unavailable ({exc}); launching classic Tkinter GUI.")
     app = HMSMasterGUI(
         dry_run=arguments.dry_run,
         output_dir=arguments.output_dir,
