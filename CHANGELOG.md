@@ -2,6 +2,21 @@
 
 All notable changes to the Hook Management System (HMS) project will be documented in this file.
 
+## [v3.18] - 2026-12-17
+
+### Added
+- Add **Waveform & Hook Audition** to the 337 West Web-DAW Console (`hms_web_gui.py` + `hms_web_ui.html`) with a HiDPI waveform + RMS energy curve canvas, draggable/clickable hook window overlay, **Play Hook** (auto-stops at hook end), **Play Track** (starts from `0:00.0` with **Pause** / **Resume Track**), dedicated **Stop** button (stops and resets playhead to `0:00.0`), and **Auto RMS** snap-back.
+- Add **Manual Hook Start Override** (`Hook Start (s)` in both the Web-DAW Console and `--tk` fallback, plus `--hook-start <seconds>` in `hms_v31_patcher.py`) with early bounds validation and native SoundFile frame clamping.
+- Add a loopback-only (`127.0.0.1` ephemeral port), token-gated HTTP byte-range audio streamer (`_LocalAudioPreviewServer` + `_QuietAudioHTTPServer`) for instant in-app scrubbing without base64 memory bloat or keep-alive abort noise.
+- Add the **Visual Clip Queue** panel in the Web-DAW Console backed by cached `ffprobe` metadata (`inspect_render_clips`), displaying `shot1..shotN` preview badges, resolution, FPS, duration, `AUDIO MUTED` / probe-error indicators, total footage vs. hook length coverage, and drag-and-drop / `▲` / `▼` / `×` shot reordering synced live with **Include Clips**.
+- Add **Persistent Studio Preferences** (`StudioPreferencesStore` in `hms_manifest.py`) stored atomically in `%LOCALAPPDATA%\Hook Management System\settings.json` for `renders_dir`, `output_dir`, `duration`, `exclude_patterns`, and window geometry (with explicit CLI `--output-dir` precedence, corrupt-JSON/missing-folder resilience, and a **Reset Defaults** control).
+- Add packaged executable (`hms_master_gui.exe --list-runs` + `--selftest`) and isolated wheel install/import smoke-test gates to `.github/workflows/build.yml`.
+- Add regression tests covering waveform/RMS analysis, manual hook start clamping & pre-mutation guards, CLI `--hook-start` conflict validation, loopback byte-range audio preview + 404 token guard, `StudioPreferencesStore` resilience, and Visual Clip Queue caching/ordering.
+
+### Changed
+- Update application labels, `pyproject.toml` (`3.18.0`), installer defaults, README, SOP runbook, and editor onboarding docs for HMS v3.18.
+- Record manual DaVinci Resolve FCP 7 XML hook-video import verification for HMS v3.17.
+
 ## [v3.17] - 2026-12-14
 
 ### Added

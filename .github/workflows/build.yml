@@ -55,7 +55,7 @@ jobs:
         run: |
           python build_exe.py
 
-      - name: Verify Binary Exists
+      - name: Verify and Smoke-Test Packaged Executable
         shell: powershell
         run: |
           $exePath = "dist\hms_master_gui\hms_master_gui.exe"
@@ -64,6 +64,10 @@ jobs:
             exit 1
           }
           Write-Host "[SUCCESS] Executable verified at $exePath" -ForegroundColor Green
+          & $exePath --list-runs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exePath --selftest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package Portable ZIP
         shell: powershell
@@ -76,6 +80,22 @@ jobs:
         shell: powershell
         run: |
           python -m build --sdist --wheel --outdir dist\python
+
+      - name: Smoke-Test Built Wheel
+        shell: powershell
+        run: |
+          $wheel = Get-ChildItem "dist\python" -Filter "*.whl" -File | Select-Object -First 1
+          if (-not $wheel) {
+            Write-Error "[FATAL] Python wheel was not found for smoke test."
+            exit 1
+          }
+          $smokeVenv = Join-Path $env:RUNNER_TEMP "hms_wheel_smoke"
+          python -m venv $smokeVenv
+          $venvPy = Join-Path $smokeVenv "Scripts\python.exe"
+          & $venvPy -m pip install --no-deps $wheel.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $venvPy -c "import hms_manifest, hms_safety, hms_metadata, hms_v31_patcher, hms_web_gui; assert hms_web_gui.resolve_asset_path('hms_web_ui.html') is not None; print('[SUCCESS] Built wheel smoke test passed.')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install Inno Setup
         if: startsWith(github.ref, 'refs/tags/')

@@ -1,6 +1,6 @@
 """
 Hook Management System (HMS) - Executable Compiler
-Version: 3.17 | 337 West Productions
+Version: 3.18 | 337 West Productions
 """
 import argparse
 import subprocess
@@ -10,7 +10,7 @@ from pathlib import Path
 
 def build() -> None:
     """Compile the HMS PyInstaller --onedir Windows executable."""
-    print("[BUILD] Compiling HMS Master GUI v3.17...")
+    print("[BUILD] Compiling HMS Master GUI v3.18...")
     spec_file = Path("hms_master_gui.spec")
 
     if not spec_file.exists():

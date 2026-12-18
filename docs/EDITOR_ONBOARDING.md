@@ -1,6 +1,6 @@
-# HMS Editor / Operator Onboarding (v3.17)
+# HMS Editor / Operator Onboarding (v3.18)
 
-This guide is for new operators and editors working with the **Hook Management System (HMS v3.17)** hook-video pipeline for the first time: prepare media, run HMS safely in the **337 West Web-DAW Console**, confirm the generated timeline, and know how to recover.
+This guide is for new operators and editors working with the **Hook Management System (HMS v3.18)** hook-video pipeline for the first time: prepare media, run HMS safely in the **337 West Web-DAW Console**, confirm the generated timeline, and know how to recover.
 
 ## 1. Prerequisites
 
@@ -31,11 +31,12 @@ pip install -r requirements.txt
 python hms_master_gui.py
 ```
 
-4. Click **Browse Audio** to choose the master audio file (`.wav`, `.flac`, `.mp3`, `.ogg`) and wait for **Target BPM** auto-estimation to finish.
-5. Click **Browse Folder** for **Renders Dir**, then select the intended video clips in the picker that opens (use **Choose Files** to revise the selection). Add **Exclude Clips** only if needed.
-6. Set **Output Dir** (or pass `--output-dir`) if you are not writing to the default `output/` path.
-7. Start with **DRY RUN** enabled.
-8. Review the planned selection and order in the Diagnostic Stream. If correct, disable **DRY RUN** and run the pipeline again to write outputs. *(Experimental full-song, image-only, and SRT modes are CLI-only and intentionally hidden from the desktop GUI.)*
+4. Click **Browse Audio** to choose the master audio file (`.wav`, `.flac`, `.mp3`, `.ogg`) and wait for waveform analysis and **Target BPM** auto-estimation to finish.
+5. Optional: Use **Play Hook**, **Play Track**, and **Stop** in the **Waveform & Hook Audition** strip to audition the audio; drag the waveform or type **Hook Start (s)** to override the auto RMS window (or click **Auto RMS** to reset).
+6. Click **Browse Folder** for **Renders Dir**, then select the intended video clips in the picker that opens (use **Choose Files** to revise the selection). Review clip resolution, FPS, duration, and footage coverage in the **Visual Clip Queue** on the right, and drag-and-drop or use `▲`/`▼`/`×` to adjust shot order. Add **Exclude Clips** only if needed.
+7. Set **Output Dir** (or pass `--output-dir`) if you are not writing to the default `output/` path. HMS remembers your last-used folders, exclude patterns, Hook Length, and window size automatically (use **Reset Defaults** to restore defaults).
+8. Start with **DRY RUN** enabled.
+9. Review the planned selection and order in the Diagnostic Stream. If correct, disable **DRY RUN** and run the pipeline again to write outputs. *(Experimental full-song, image-only, and SRT modes are CLI-only and intentionally hidden from the desktop GUI.)*
 
 ## 3. Safe execution habits
 

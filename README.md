@@ -1,6 +1,6 @@
 # Hook Management System (HMS)
 
-Version: v3.17
+Version: v3.18
 
 Automated Python pipeline and **337 West Web-DAW** desktop console (PyWebView, with `--tk` Tkinter fallback) for syncing AI-generated music hooks, transient beat markers, and video shots into DaVinci Resolve using FCP 7 XML (`xmeml v5`) interchange.
 
@@ -92,7 +92,7 @@ This generates a Windows executable in the `dist` directory.
 Install the wheel attached to a GitHub Release with Python 3.10 or later:
 
 ```powershell
-python -m pip install .\hook_management_system-3.17.0-py3-none-any.whl
+python -m pip install .\hook_management_system-3.18.0-py3-none-any.whl
 hms
 ```
 
@@ -102,17 +102,17 @@ The Python package includes the HMS GUI and CLI modules. It requires `ffprobe` o
 
 Launching `python hms_master_gui.py` (or `hms`) opens the **337 West Web-DAW Console** (PyWebView) focused cleanly on the hook-video workflow. Pass `--tk` to launch the classic Tkinter GUI fallback.
 
-The console includes a **DRY RUN** toggle, **VERIFY ONLY**, **Open** output folder shortcut, an in-app **LIST RUNS** / **RESTORE RUN** snapshot history modal, and **ROLLBACK LAST**. Run manifests, rename maps, and overwritten-output backups are stored under `rollback/`. All generated files (`.json`, `.txt`, `.xml`, `.wav`, `.srt`) use atomic zero-byte-protected writes (`flush` + `os.fsync` + size verification + `os.replace`).
+The console includes a **DRY RUN** toggle, **VERIFY ONLY**, **Open** output folder shortcut, an in-app **LIST RUNS** / **RESTORE RUN** snapshot history modal, **ROLLBACK LAST**, a **Visual Clip Queue** (showing per-clip `ffprobe` resolution, FPS, duration, total footage vs. hook length, and drag-and-drop / arrow reordering synced directly to **Include Clips**), and automatic **Studio Preferences** persistence (`%LOCALAPPDATA%\Hook Management System\settings.json`, with a **Reset Defaults** button). Run manifests, rename maps, and overwritten-output backups are stored under `rollback/`. All generated files (`.json`, `.txt`, `.xml`, `.wav`, `.srt`) use atomic zero-byte-protected writes (`flush` + `os.fsync` + size verification + `os.replace`).
 
 Use the **Output Dir** field to choose where generated hook timestamps, beat markers, the trimmed WAV, and timeline XML are saved (default: `output/` in the current working directory). The trimmed file is named `<slug>_master_trimmed.wav`; the timeline XML is `<slug>_davinci_timeline.xml`.
 
-When you select a new master audio file with **Browse Audio**, HMS estimates its BPM in the background and updates **Target BPM** for that file. The complete-pipeline and Step 0 controls stay locked until estimation finishes. You can edit the estimate before running. If estimation fails, HMS visibly warns and uses the 170 BPM default rather than keeping a previous track's value. Recognized trailing suffixes (`_master`, `_master_audio`, `_master_trimmed`, `_master_mix`, `_trimmed`) are stripped automatically when deriving the track slug.
+When you select a new master audio file with **Browse Audio**, HMS computes a waveform + RMS preview, highlights the auto-detected hook window, and estimates **Target BPM** in the background. You can audition the hook or full track directly inside the console (**Play Hook** / **Play Track**), drag the waveform or type a **Hook Start (s)** value to override the automatic RMS window, or click **Auto RMS** to snap back to the strongest energy peak. The complete-pipeline and Step 0 controls stay locked until estimation finishes. You can edit the estimate before running. If estimation fails, HMS visibly warns and uses the 170 BPM default rather than keeping a previous track's value. Recognized trailing suffixes (`_master`, `_master_audio`, `_master_trimmed`, `_master_mix`, `_trimmed`) are stripped automatically when deriving the track slug.
 
-The command-line utility supports headless hook execution, recovery, self-tests, and optional experimental flags (`--full-song`, `--image-only`, `--subtitles` — hidden from the GUI to keep the desktop workflow focused on hook videos):
+The command-line utility supports headless hook execution, manual hook start overrides (`--hook-start <seconds>`), recovery, self-tests, and optional experimental flags (`--full-song`, `--image-only`, `--subtitles` — hidden from the GUI to keep the desktop workflow focused on hook videos):
 
 ```powershell
 python hms_v31_patcher.py --dry-run --audio "C:\audio\track.wav" --renders "C:\renders" --slug track --include "shot_2a*" --include "shot_2b*" --exclude "*_final*" --output-dir "D:\HMS\output"
-python hms_v31_patcher.py --audio "C:\audio\track.wav" --renders "C:\renders" --slug track --include "shot_2a*" --include "shot_2b*"
+python hms_v31_patcher.py --audio "C:\audio\track.wav" --renders "C:\renders" --slug track --hook-start 42.5 --include "shot_2a*" --include "shot_2b*"
 python hms_v31_patcher.py --verify-only --slug track --renders "C:\renders" --output-dir "D:\HMS\output"
 python hms_v31_patcher.py --rollback
 python hms_v31_patcher.py --restore run_003
@@ -128,10 +128,11 @@ To open the GUI with dry-run enabled, use `python hms_master_gui.py --dry-run`; 
 The GitHub Actions workflow in `.github/workflows/build.yml` is a release-focused validation and packaging pipeline. It:
 
 - installs the project dependencies
+- runs all module `--selftest` drivers and the full regression test suite
 - runs the Windows PyInstaller build from `build_exe.py`
-- checks that the generated EXE is present
+- checks that the generated EXE is present and smoke-tests `hms_master_gui.exe --list-runs` and `--selftest`
 - creates the portable ZIP package and Windows installer for tagged releases
-- builds the Python wheel and source distribution
+- builds the Python wheel and source distribution and smoke-tests installing/importing the wheel in an isolated virtual environment
 - uploads all release artifacts to GitHub when a version tag is pushed
 
 Use this workflow as the release gate for packaged builds. Confirm the local Resolve import path, rollback workflow, and dry-run validation before treating a new tag as production-ready.
@@ -143,7 +144,7 @@ Start here for the day-to-day production flow:
 - [`docs/DAVINCI_RESOLVE_SOP.md`](docs/DAVINCI_RESOLVE_SOP.md) — concise operator runbook for HMS execution, Resolve import, verification, recovery, and final export
 - [`docs/EDITOR_ONBOARDING.md`](docs/EDITOR_ONBOARDING.md) — onboarding guide for new editors/operators
 
-The FCP 7 XML import workflow was manually verified in DaVinci Resolve for HMS v3.12; confirm local Resolve import on the v3.17 build before tagging a production release. The GitHub Actions workflow runs all module `--selftest` drivers and the full regression test suite and builds release packages, but does not smoke-test packaged executables or import a generated timeline into Resolve.
+The FCP 7 XML hook-video import workflow was manually verified in DaVinci Resolve on HMS v3.17. The GitHub Actions workflow runs all module `--selftest` drivers, the full regression test suite, and packaged EXE + wheel smoke tests, and builds release packages, but does not import a generated timeline into DaVinci Resolve.
 
 ## Changelog
 

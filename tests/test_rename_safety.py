@@ -1521,6 +1521,315 @@ class WebDawGuiTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             dispatch_cli(bad_args)
 
+    def test_waveform_analysis_and_manual_hook_start_override(self):
+        import numpy as np
+        import soundfile as sf
+        from hms_master_gui import (
+            analyze_audio_waveform,
+            run_step_0_audio_analysis,
+            run_step_2_audio_trimmer,
+        )
+
+        sr = 22050
+        samples = np.zeros((int(10.0 * sr), 2), dtype=np.float32)
+        t = np.linspace(0.0, 3.0, int(3.0 * sr), endpoint=False, dtype=np.float32)
+        tone = 0.6 * np.sin(2.0 * np.pi * 220.0 * t)
+        samples[int(6.0 * sr) : int(9.0 * sr), 0] = tone
+        samples[int(6.0 * sr) : int(9.0 * sr), 1] = tone
+        audio = self.root / "hook_override.wav"
+        sf.write(str(audio), samples, samplerate=sr, subtype="PCM_24")
+
+        out_dir = self.root / "output"
+        out_dir.mkdir()
+
+        wf = analyze_audio_waveform(audio, window_duration=4.0, num_bins=80)
+        self.assertEqual(len(wf["peaks"]), 80)
+        self.assertEqual(len(wf["rms"]), 80)
+        self.assertFalse(wf["window_exceeds_audio"])
+        self.assertAlmostEqual(wf["duration"], 10.0, places=2)
+
+        auto_res = run_step_0_audio_analysis(
+            str(audio), "auto_demo", target_bpm=120.0, window_duration=4.0, output_dir=out_dir
+        )
+        self.assertEqual(auto_res["hook_mode"], "auto_rms")
+        self.assertAlmostEqual(wf["auto_hook_start_s"], auto_res["hook_start_s"], places=2)
+
+        manual_res = run_step_0_audio_analysis(
+            str(audio),
+            "manual_demo",
+            target_bpm=120.0,
+            window_duration=4.0,
+            output_dir=out_dir,
+            hook_start_s=1.75,
+        )
+        self.assertEqual(manual_res["hook_mode"], "manual")
+        self.assertAlmostEqual(manual_res["hook_start_s"], 1.75, places=3)
+        self.assertAlmostEqual(manual_res["hook_end_s"], 5.75, places=3)
+
+        trimmed = run_step_2_audio_trimmer(str(audio), "manual_demo", output_dir=out_dir)
+        self.assertTrue(trimmed.is_file() and trimmed.stat().st_size > 44)
+
+        short_wf = analyze_audio_waveform(audio, window_duration=25.0, num_bins=32)
+        self.assertTrue(short_wf["window_exceeds_audio"])
+
+        with self.assertRaisesRegex(ValueError, "exceeds maximum allowed start"):
+            run_step_0_audio_analysis(
+                str(audio),
+                "oob_demo",
+                target_bpm=120.0,
+                window_duration=4.0,
+                output_dir=out_dir,
+                hook_start_s=7.5,
+            )
+
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            run_step_0_audio_analysis(
+                str(audio),
+                "neg_demo",
+                target_bpm=120.0,
+                window_duration=4.0,
+                output_dir=out_dir,
+                hook_start_s=-1.0,
+            )
+
+    def test_execute_pipeline_rejects_out_of_bounds_hook_start_before_mutations(self):
+        import numpy as np
+        import soundfile as sf
+
+        sr = 22050
+        audio = self.root / "short_master.wav"
+        sf.write(str(audio), np.zeros((int(8.0 * sr), 2), dtype=np.float32), samplerate=sr, subtype="PCM_24")
+        renders = self.root / "renders"
+        renders.mkdir()
+        (renders / "shot_a.mp4").write_bytes(b"video")
+        out_dir = self.root / "output"
+        out_dir.mkdir()
+
+        with (
+            patch("hms_master_gui.RollbackStore") as store_mock,
+            patch("hms_master_gui.run_step_1_shot_renamer") as renamer_mock,
+        ):
+            with self.assertRaisesRegex(ValueError, "exceeds maximum allowed start"):
+                execute_pipeline(
+                    str(audio),
+                    str(renders),
+                    "track",
+                    duration=4.0,
+                    output_dir=out_dir,
+                    include_patterns=["shot_a.mp4"],
+                    hook_start_s=6.0,
+                )
+
+        store_mock.return_value.begin_run.assert_not_called()
+        renamer_mock.assert_not_called()
+
+    def test_cli_hook_start_flag_and_conflict_guards(self):
+        from hms_v31_patcher import build_argument_parser, dispatch_cli
+
+        parser = build_argument_parser()
+        args = parser.parse_args(
+            [
+                "--audio", "master.wav",
+                "--renders", "renders",
+                "--slug", "track",
+                "--include", "shot*.mp4",
+                "--hook-start", "14.25",
+            ]
+        )
+        with patch("hms_master_gui.execute_pipeline") as pipeline:
+            self.assertTrue(dispatch_cli(args))
+        self.assertEqual(pipeline.call_args.kwargs["hook_start_s"], 14.25)
+
+        for bad_argv in (
+            ["--audio", "master.wav", "--renders", "renders", "--slug", "track", "--full-song", "--hook-start", "5.0"],
+            ["--rollback", "--hook-start", "5.0"],
+            ["--verify-only", "--slug", "track", "--hook-start", "5.0"],
+        ):
+            with self.assertRaises(ValueError):
+                dispatch_cli(parser.parse_args(bad_argv))
+
+    def test_web_bridge_waveform_recalc_and_byte_range_preview(self):
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+        import numpy as np
+        import soundfile as sf
+        from hms_web_gui import HMSWebBridge, WEB_UI_FILENAME, resolve_asset_path
+
+        html = resolve_asset_path(WEB_UI_FILENAME).read_text(encoding="utf-8")
+        for token in ('id="waveformCanvas"', 'id="hookStartSeconds"', 'id="playHookBtn"', 'id="stopAudioBtn"', 'id="autoRmsBtn"'):
+            self.assertIn(token, html)
+
+        sr = 22050
+        samples = np.zeros((int(8.0 * sr), 2), dtype=np.float32)
+        t = np.linspace(0.0, 2.0, int(2.0 * sr), endpoint=False, dtype=np.float32)
+        samples[int(4.0 * sr) : int(6.0 * sr), 0] = 0.5 * np.sin(2.0 * np.pi * 180.0 * t)
+        samples[int(4.0 * sr) : int(6.0 * sr), 1] = 0.5 * np.sin(2.0 * np.pi * 180.0 * t)
+        audio = self.root / "bridge_preview.wav"
+        sf.write(str(audio), samples, samplerate=sr, subtype="PCM_24")
+
+        bridge = HMSWebBridge(root_dir=self.root)
+        try:
+            bridge._audio_selection_generation = 1
+            bridge._selected_audio_path = str(audio.resolve())
+            bridge._bpm_pending = True
+            bridge._estimate_bpm_worker(str(audio), 1, window_duration=4.0)
+
+            polled = bridge.poll_state(0)
+            self.assertEqual(polled["waveform_generation"], 1)
+            wf = polled["waveform"]
+            self.assertIsNotNone(wf)
+            self.assertEqual(len(wf["peaks"]), 240)
+            self.assertTrue(wf["audio_url"].startswith("http://127.0.0.1:"))
+
+            # Verify HTTP 206 byte-range seeking and invalid-token 404 guard.
+            req = Request(wf["audio_url"], headers={"Range": "bytes=0-15"})
+            with urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 206)
+                self.assertEqual(len(resp.read()), 16)
+
+            bad_url = wf["audio_url"].rsplit("/audio/", 1)[0] + "/audio/wrong_token"
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(bad_url, timeout=5)
+            try:
+                self.assertEqual(ctx.exception.code, 404)
+            finally:
+                ctx.exception.close()
+
+            # Verify fast recalculate_auto_hook updates window bounds.
+            recalc = bridge.recalculate_auto_hook("2.0")
+            self.assertTrue(recalc["ok"])
+            self.assertEqual(recalc["window_duration"], 2.0)
+            self.assertAlmostEqual(recalc["max_hook_start_s"], 6.0, places=2)
+        finally:
+            bridge.close()
+
+    def test_studio_preferences_persistence_resilience_and_cli_precedence(self):
+        from hms_manifest import StudioPreferencesStore, write_text_atomic
+        from hms_web_gui import HMSWebBridge
+
+        prefs_file = self.root / "prefs" / "settings.json"
+        renders = self.root / "studio_renders"
+        saved_out = self.root / "saved_out"
+        cli_out = self.root / "cli_out"
+        renders.mkdir()
+
+        store = StudioPreferencesStore(settings_path=prefs_file)
+        saved = store.save(
+            {
+                "renders_dir": str(renders),
+                "output_dir": str(saved_out),
+                "duration": "35.5",
+                "exclude_patterns": "*_wip*",
+                "window_width": 500,  # Below minimum -> clamped
+                "window_height": 900,
+            }
+        )
+        self.assertEqual(saved["window_width"], StudioPreferencesStore.MIN_WINDOW_WIDTH)
+        self.assertEqual(saved["window_height"], 900)
+
+        # Bridge without explicit output_dir loads saved preferences.
+        b_saved = HMSWebBridge(root_dir=self.root, preferences_store=store)
+        try:
+            init_saved = b_saved.get_initial_state()
+            self.assertEqual(init_saved["renders_dir"], str(renders.resolve()))
+            self.assertEqual(init_saved["output_dir"], str(saved_out.resolve()))
+            self.assertEqual(init_saved["duration"], "35.5")
+            self.assertEqual(init_saved["exclude_patterns"], "*_wip*")
+        finally:
+            b_saved.close()
+
+        # Explicit CLI output_dir wins over saved output_dir.
+        b_cli = HMSWebBridge(output_dir=cli_out, root_dir=self.root, preferences_store=store)
+        try:
+            self.assertEqual(b_cli.get_initial_state()["output_dir"], str(cli_out.resolve()))
+            reset_res = b_cli.reset_preferences()
+            self.assertTrue(reset_res["ok"])
+            self.assertEqual(reset_res["duration"], "40.0")
+            self.assertFalse(prefs_file.exists())
+        finally:
+            b_cli.close()
+
+        # Deleted renders folder & corrupt JSON both fall back cleanly.
+        store.save({"renders_dir": str(renders)})
+        renders.rmdir()
+        self.assertEqual(store.load()["renders_dir"], "")
+        write_text_atomic(prefs_file, "{corrupt json")
+        self.assertEqual(store.load()["duration"], "40.0")
+
+    def test_visual_clip_queue_inspection_ordering_caching_and_errors(self):
+        from hms_web_gui import HMSWebBridge, WEB_UI_FILENAME, resolve_asset_path
+
+        html = resolve_asset_path(WEB_UI_FILENAME).read_text(encoding="utf-8")
+        for token in (
+            'id="clipQueuePanel"',
+            'id="clipQueueList"',
+            'id="clipCoverageChip"',
+            'id="resetPrefsBtn"',
+            'id="refreshQueueBtn"',
+        ):
+            self.assertIn(token, html)
+
+        renders = self.root / "renders"
+        renders.mkdir()
+        clip_b = renders / "uuid_b.mp4"
+        clip_a = renders / "uuid_a.mov"
+        clip_bad = renders / "corrupt.mp4"
+        clip_b.write_bytes(b"video-b")
+        clip_a.write_bytes(b"video-a")
+        clip_bad.write_bytes(b"broken")
+
+        def fake_probe(path):
+            name = Path(path).name
+            if name == "corrupt.mp4":
+                raise RuntimeError("Invalid moov atom")
+            if name == "uuid_b.mp4":
+                return {
+                    "has_video": True,
+                    "has_audio": True,
+                    "duration": 15.25,
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": "24000/1001",
+                }
+            return {
+                "has_video": True,
+                "has_audio": False,
+                "duration": 10.5,
+                "width": 1080,
+                "height": 1920,
+                "fps": "60/1",
+            }
+
+        bridge = HMSWebBridge(root_dir=self.root)
+        try:
+            with patch("hms_web_gui.probe_media", side_effect=fake_probe) as mocked_probe:
+                res = bridge.inspect_render_clips(
+                    str(renders), "uuid_b.mp4, uuid_a.mov, corrupt.mp4", ""
+                )
+                # Reorder should reuse cache for valid clips without re-probing them.
+                res_reordered = bridge.inspect_render_clips(
+                    str(renders), "uuid_a.mov, uuid_b.mp4", ""
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["clip_count"], 3)
+            self.assertEqual(res["error_count"], 1)
+            self.assertAlmostEqual(res["total_duration"], 25.75, places=2)
+            self.assertEqual([c["name"] for c in res["clips"]], ["uuid_b.mp4", "uuid_a.mov", "corrupt.mp4"])
+            self.assertEqual(res["clips"][0]["target_name"], "shot1.mp4")
+            self.assertEqual(res["clips"][0]["fps"], "23.98")
+            self.assertEqual(res["clips"][1]["fps"], "60")
+            self.assertIn("Invalid moov atom", res["clips"][2]["error"])
+
+            self.assertTrue(res_reordered["ok"])
+            self.assertEqual([c["name"] for c in res_reordered["clips"]], ["uuid_a.mov", "uuid_b.mp4"])
+            self.assertEqual(res_reordered["clips"][0]["target_name"], "shot1.mov")
+            self.assertEqual(mocked_probe.call_count, 3)
+
+            empty_res = bridge.inspect_render_clips(str(renders), "", "")
+            self.assertTrue(empty_res["ok"] and empty_res["clip_count"] == 0)
+        finally:
+            bridge.close()
+
 
 if __name__ == "__main__":
     unittest.main()

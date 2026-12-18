@@ -343,6 +343,13 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bpm", type=float, default=170.0)
     parser.add_argument("--duration", type=float, default=40.0)
     parser.add_argument(
+        "--hook-start",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="optional manual hook start timestamp in seconds (omit for auto RMS detection)",
+    )
+    parser.add_argument(
         "--full-song",
         action="store_true",
         help="build a full-song timeline (video clips play once at natural speed and must cover the song)",
@@ -384,6 +391,7 @@ def dispatch_cli(args, gui_factory=None, selftest_runner=None):
         )
     image_only = bool(getattr(args, "image_only", False))
     subtitles = getattr(args, "subtitles", None)
+    hook_start = getattr(args, "hook_start", None)
     use_tk = bool(getattr(args, "tk", False))
     if use_tk and (args.rollback or args.restore or args.list_runs or args.verify_only):
         raise ValueError(
@@ -399,6 +407,7 @@ def dispatch_cli(args, gui_factory=None, selftest_runner=None):
         or args.full_song
         or image_only
         or subtitles
+        or hook_start is not None
     ):
         raise ValueError(
             "Rollback, restore, and list-runs cannot be combined with pipeline arguments."
@@ -412,6 +421,7 @@ def dispatch_cli(args, gui_factory=None, selftest_runner=None):
         or args.full_song
         or image_only
         or subtitles
+        or hook_start is not None
     ):
         raise ValueError("--verify cannot be combined with pipeline arguments.")
     if args.list_runs:
@@ -444,8 +454,8 @@ def dispatch_cli(args, gui_factory=None, selftest_runner=None):
         print(f"[SUCCESS] Restored run {manifest['run_id']}.")
         return True
     if args.verify_only:
-        if args.audio or args.full_song:
-            raise ValueError("--verify-only does not accept --audio or --full-song.")
+        if args.audio or args.full_song or hook_start is not None:
+            raise ValueError("--verify-only does not accept --audio, --full-song, or --hook-start.")
         if args.include_patterns or args.exclude_patterns:
             raise ValueError("--verify-only does not accept clip include/exclude patterns.")
         if not args.slug:
@@ -464,6 +474,9 @@ def dispatch_cli(args, gui_factory=None, selftest_runner=None):
     if args.verify:
         print("[INFO] VERIFY mode enabled.")
 
+    if args.full_song and hook_start is not None:
+        raise ValueError("--hook-start cannot be combined with --full-song.")
+
     cli_run_requested = bool(
         args.audio
         or args.renders
@@ -473,6 +486,7 @@ def dispatch_cli(args, gui_factory=None, selftest_runner=None):
         or args.full_song
         or image_only
         or subtitles
+        or hook_start is not None
     )
     if args.dry_run or cli_run_requested:
         if not args.audio or not args.renders or not args.slug:
@@ -496,6 +510,7 @@ def dispatch_cli(args, gui_factory=None, selftest_runner=None):
             image_only=image_only,
             full_song=args.full_song,
             subtitle_path=subtitles,
+            hook_start_s=hook_start,
         )
         return True
     return False
@@ -543,16 +558,34 @@ def run_selftest() -> bool:
 
         parser = build_argument_parser()
         parsed = parser.parse_args(
-            ["--audio", "a.wav", "--renders", "r", "--slug", "s", "--image-only", "--subtitles", "l.srt"]
+            [
+                "--audio",
+                "a.wav",
+                "--renders",
+                "r",
+                "--slug",
+                "s",
+                "--hook-start",
+                "12.5",
+                "--image-only",
+                "--subtitles",
+                "l.srt",
+            ]
         )
         assert parsed.image_only is True and parsed.subtitles == "l.srt"
+        assert parsed.hook_start == 12.5
 
-        bad_combo = parser.parse_args(["--rollback", "--image-only"])
-        try:
-            dispatch_cli(bad_combo)
-            raise AssertionError("Expected --rollback --image-only to fail")
-        except ValueError:
-            pass
+        for bad_argv in (
+            ["--rollback", "--image-only"],
+            ["--rollback", "--hook-start", "5.0"],
+            ["--full-song", "--hook-start", "5.0"],
+        ):
+            bad_combo = parser.parse_args(bad_argv)
+            try:
+                dispatch_cli(bad_combo)
+                raise AssertionError(f"Expected {bad_argv} to fail")
+            except ValueError:
+                pass
 
         print("[SELFTEST] hms_v31_patcher: PASS")
         return True

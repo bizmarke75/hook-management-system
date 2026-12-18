@@ -1,7 +1,7 @@
 # 337 West Productions — HMS Operator Runbook
 
 **Document ID:** SOP-HMS-001
-**Project:** Hook Management System (HMS) v3.17
+**Project:** Hook Management System (HMS) v3.18
 **Target Platform:** DaVinci Resolve Free (v18.x / v19.x+) on Windows 10/11
 **Interchange Format:** Apple Final Cut Pro 7 XML (`xmeml v5`)
 **Timeline Standard:** Source-derived resolution | 24.0 fps | 40.000s hook by default (configurable Hook Length)
@@ -45,12 +45,13 @@ If a custom **Output Dir** is chosen in the HMS GUI or passed via `--output-dir`
 ### GUI workflow (337 West Web-DAW Console)
 
 1. Launch `python hms_master_gui.py` (or `hms`; pass `--tk` to use the classic Tkinter fallback).
-2. Click **Browse Audio** to select the master audio file (`.wav`, `.flac`, `.mp3`, `.ogg`) and wait for automatic **Target BPM** estimation to finish.
-3. Click **Browse Folder** for **Renders Dir** and select the intended video clips in the file picker (or click **Choose Files** anytime to adjust the selection).
-4. Set **Output Dir** if needed (click **Open** to jump straight to the output folder in Explorer).
-5. Add optional **Exclude Clips** patterns if some files should be skipped, and verify **Track Slug**, **Target BPM**, and **Hook Length (s)**.
-6. Enable **DRY RUN** and click **RUN COMPLETE HOOK PIPELINE (STEPS 0 → 4)** to preview planned renames and outputs in the Diagnostic Stream.
-7. When the preview looks right, turn off **DRY RUN**, run the pipeline again, and review the log output.
+2. Click **Browse Audio** to select the master audio file (`.wav`, `.flac`, `.mp3`, `.ogg`) and wait for automatic waveform analysis and **Target BPM** estimation to finish.
+3. Optional: Use **Play Hook**, **Play Track** (starts from `0:00.0`, pauses/resumes in place), and **Stop** (resets playhead to `0:00.0`) in the **Waveform & Hook Audition** strip to preview the detected hook window; drag the waveform or enter **Hook Start (s)** to override the auto RMS window (or click **Auto RMS** to reset).
+4. Click **Browse Folder** for **Renders Dir** and select the intended video clips in the file picker (or click **Choose Files** anytime to adjust the selection). Use the **Visual Clip Queue** on the right to inspect each clip's `ffprobe` resolution, FPS, duration, and footage coverage, and drag-and-drop or use `▲`/`▼`/`×` to reorder or trim the shot sequence.
+5. Set **Output Dir** if needed (click **Open** to jump straight to the output folder in Explorer). HMS remembers your last-used folders, exclude patterns, Hook Length, and window size automatically (use **Reset Defaults** to clear saved preferences).
+6. Add optional **Exclude Clips** patterns if some files should be skipped, and verify **Track Slug**, **Target BPM**, **Hook Length (s)**, and **Hook Start (s)**.
+7. Enable **DRY RUN** and click **RUN COMPLETE HOOK PIPELINE (STEPS 0 → 4)** to preview planned renames and outputs in the Diagnostic Stream.
+8. When the preview looks right, turn off **DRY RUN**, run the pipeline again, and review the log output.
 
 ### CLI workflow
 
@@ -163,18 +164,18 @@ Add to the render queue and render all.
 
 ## 8. Release verification checklist
 
-The current tag-triggered GitHub Actions workflow runs repository regression tests, builds the executable, portable ZIP, installer, wheel, and source archive, and checks that expected files exist. It does not launch the packaged executable, smoke-test the wheel install path, or import a generated timeline into Resolve. The workflow publishes a non-draft release directly from a version tag; it does not provide a staged candidate review.
+The current tag-triggered GitHub Actions workflow runs all module self-tests and repository regression tests, builds the executable, portable ZIP, installer, wheel, and source archive, smoke-tests the packaged EXE (`--list-runs` / `--selftest`) and wheel install/import path, and checks that expected files exist. It does not launch the desktop WebView GUI interactively or import a generated timeline into Resolve. The workflow publishes a non-draft release directly from a version tag; it does not provide a staged candidate review.
 
 Before creating a release tag, close these validation gaps against the exact candidate commit and artifacts:
 
 - Run all module self-tests (`python <module>.py --selftest` for `hms_manifest.py`, `hms_safety.py`, `hms_metadata.py`, `hms_v31_patcher.py`, `hms_master_gui.py`, `hms_web_gui.py`, `build_exe.py`) and `python -m unittest discover -s tests -v`.
-- On a clean Windows environment, launch the packaged EXE (Web-DAW Console and `--tk` fallback) and smoke-test dry run and verify-only.
-- Install and import the built wheel; inspect the portable ZIP and installer contents and confirm version labels match the `v3.17` tag.
+- On a clean Windows environment, launch the packaged EXE (Web-DAW Console and `--tk` fallback) and smoke-test waveform audition, Visual Clip Queue reordering, dry run, and verify-only.
+- Inspect the portable ZIP and installer contents and confirm version labels match the `v3.18` tag.
 - Exercise include/exclude ordering and a custom output directory with representative media.
 - Complete a restore drill using a disposable run with both pre-existing output files and renamed clips; confirm the restore returns each item to its prior state.
 - Keep the working-directory `rollback/` folder available for recovery, but exclude it from source and release artifacts; test recovery when a backup or destination is missing or occupied. The app restore covers run outputs and clip renames; it is not a documented rollback mechanism for published installers or releases.
 - Import the generated XML and relink media in the current production Resolve version before release approval.
 
-These are release gates for a packaged HMS v3.17 build. The last manual Resolve import validation note is for HMS v3.12; re-confirm Resolve import against v3.17 before treating a tag as production-ready.
+These are release gates for packaged HMS builds. The FCP 7 XML hook-video import workflow was manually verified in DaVinci Resolve on HMS v3.17; re-confirm Resolve import whenever XML generation logic changes before tagging a new production release.
 
 ---

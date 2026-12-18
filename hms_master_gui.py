@@ -1,5 +1,5 @@
 """
-337 West Productions - Hook Management System (HMS) v3.17
+337 West Productions - Hook Management System (HMS) v3.18
 Module: hms_master_gui.py
 Architecture: PyWebView 337 West Web-DAW + Tkinter Fallback | SoundFile 24-bit Trimmer | Librosa Beat Tracker
 Target: DaVinci Resolve Free 24fps FCP 7 XML (xmeml v5) Interchange
@@ -24,7 +24,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from hms_metadata import probe_media
-from hms_manifest import ManifestStore, write_text_atomic
+from hms_manifest import ManifestStore, StudioPreferencesStore, write_text_atomic
 from hms_safety import (
     LEGACY_MASTER_AUDIO_SUFFIX,
     MASTER_AUDIO_SUFFIX,
@@ -74,6 +74,92 @@ def _validate_duration(duration_value: float) -> float:
     if duration > 600:
         raise ValueError("Duration exceeds the maximum supported value (600s).")
     return duration
+
+
+def _validate_optional_hook_start(hook_start_value: float | str | None) -> float | None:
+    """Parse and validate an optional manual hook start timestamp in seconds.
+
+    Returns None when omitted or blank (Auto RMS mode). Raises ValueError for
+    non-numeric, non-finite, or negative timestamps.
+    """
+    if hook_start_value is None:
+        return None
+    if isinstance(hook_start_value, str):
+        cleaned = hook_start_value.strip()
+        if not cleaned:
+            return None
+        hook_start_value = cleaned
+    try:
+        start_s = float(hook_start_value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Hook start must be a non-negative number in seconds (got {hook_start_value!r}).") from exc
+    if not math.isfinite(start_s) or start_s < 0.0:
+        raise ValueError(f"Hook start must be a finite non-negative timestamp in seconds (got {start_s}).")
+    return round(start_s, 3)
+
+
+def _clamp_hook_start_to_native_frames(
+    hook_start_s: float,
+    window_duration: float,
+    effective_duration: float,
+    samplerate: int,
+    total_frames: int,
+) -> float:
+    """Clamp a hook start timestamp so SoundFile trimming never reads past EOF."""
+    max_start_s = math.floor(max(0.0, effective_duration - window_duration) * 1000) / 1000
+    clamped = min(max(0.0, round(float(hook_start_s), 3)), max_start_s)
+    native_trim_frames = int(window_duration * samplerate)
+    while (
+        clamped > 0.0
+        and int(clamped * samplerate) + native_trim_frames > total_frames
+    ):
+        clamped = max(0.0, round(clamped - 0.001, 3))
+    return clamped
+
+
+def compute_auto_hook_start_from_rms(
+    rms: np.ndarray,
+    frames_per_sec: float,
+    window_duration: float,
+    effective_duration: float,
+    samplerate: int,
+    total_frames: int,
+) -> float:
+    """Compute the highest-energy RMS sliding-window hook start clamped to native frames."""
+    if rms.size == 0 or frames_per_sec <= 0:
+        return 0.0
+    window_frames = max(1, min(len(rms), int(window_duration * frames_per_sec)))
+    window_kernel = np.ones(window_frames)
+    integrated_energy = np.convolve(rms, window_kernel, mode="valid")
+    best_frame_idx = int(np.argmax(integrated_energy))
+    raw_start_s = float(best_frame_idx / frames_per_sec)
+    return _clamp_hook_start_to_native_frames(
+        raw_start_s,
+        window_duration,
+        effective_duration,
+        samplerate,
+        total_frames,
+    )
+
+
+def _downsample_envelope(values: np.ndarray, num_bins: int) -> list[float]:
+    """Downsample a 1D non-negative signal into normalized [0.0, 1.0] display bins."""
+    bins = max(16, min(1024, int(num_bins)))
+    if values.size == 0:
+        return [0.0] * bins
+    arr = np.abs(np.asarray(values, dtype=np.float32)).reshape(-1)
+    edges = np.linspace(0, arr.size, bins + 1, dtype=int)
+    pooled = np.zeros(bins, dtype=np.float32)
+    for idx in range(bins):
+        start_idx = int(edges[idx])
+        end_idx = max(start_idx + 1, int(edges[idx + 1]))
+        segment = arr[start_idx : min(end_idx, arr.size)]
+        if segment.size > 0:
+            pooled[idx] = float(np.max(segment))
+    peak_max = float(np.max(pooled))
+    if peak_max > 0.0:
+        pooled = pooled / peak_max
+    return [round(float(val), 3) for val in pooled]
 
 
 def _validate_audio_analysis_size(audio_file: Path) -> None:
@@ -134,11 +220,8 @@ def _write_wav_atomic(
     return target_wav
 
 
-def estimate_audio_bpm(audio_path: str | Path) -> float:
-    """Estimate tempo from the selected audio without using a previous track's BPM."""
-    audio_file = Path(audio_path).expanduser().resolve()
-    _validate_audio_analysis_size(audio_file)
-    y, sr = librosa.load(str(audio_file), sr=22050, mono=True)
+def estimate_bpm_from_samples(y: np.ndarray, sr: int) -> float:
+    """Estimate tempo in BPM from already-loaded mono audio samples."""
     onset_envelope = librosa.onset.onset_strength(y=y, sr=sr, hop_length=512)
     if onset_envelope.size == 0 or float(np.max(onset_envelope)) <= 0:
         raise ValueError("No beat activity was detected in the selected audio.")
@@ -151,6 +234,108 @@ def estimate_audio_bpm(audio_path: str | Path) -> float:
     )
     tempo = float(np.asarray(tempos).reshape(-1)[0])
     return round(_validate_bpm(tempo), 2)
+
+
+def estimate_audio_bpm(audio_path: str | Path) -> float:
+    """Estimate tempo from the selected audio without using a previous track's BPM."""
+    audio_file = Path(audio_path).expanduser().resolve()
+    _validate_audio_analysis_size(audio_file)
+    y, sr = librosa.load(str(audio_file), sr=22050, mono=True)
+    return estimate_bpm_from_samples(y, sr)
+
+
+def analyze_audio_waveform(
+    audio_path: str | Path,
+    window_duration: float = 40.0,
+    num_bins: int = 240,
+    include_bpm: bool = False,
+    return_rms_state: bool = False,
+) -> dict:
+    """Analyze audio into display waveform/RMS bins and auto-detected hook bounds.
+
+    Returns a JSON-serializable dictionary suitable for UI rendering (unless
+    return_rms_state=True, which attaches an internal '_rms_state' tuple for
+    instant hook-length recalculations without reloading audio).
+    """
+    audio_file = Path(audio_path).expanduser().resolve()
+    _validate_audio_analysis_size(audio_file)
+    window_duration = _validate_duration(window_duration)
+
+    try:
+        audio_info = sf.info(str(audio_file))
+    except Exception as exc:
+        raise ValueError(
+            f"Master audio '{audio_file.name}' cannot be opened by SoundFile for 24-bit trimming: {exc}. "
+            "Convert the file to WAV, FLAC, MP3, or OGG."
+        ) from exc
+    if audio_info.frames <= 0 or audio_info.samplerate <= 0:
+        raise ValueError(f"Master audio '{audio_file.name}' contains no readable frames.")
+
+    native_duration = audio_info.frames / audio_info.samplerate
+    y, sr = librosa.load(str(audio_file), sr=22050, mono=True)
+    total_duration = librosa.get_duration(y=y, sr=sr)
+    effective_duration = min(total_duration, native_duration)
+
+    hop_length = 512
+    frame_length = 2048
+    rms = librosa.feature.rms(y=y, frame_length=frame_length, hop_length=hop_length)[0]
+    frames_per_sec = sr / hop_length
+
+    window_exceeds_audio = effective_duration < window_duration
+    preview_window = min(window_duration, effective_duration) if effective_duration > 0 else 0.0
+    if window_exceeds_audio:
+        auto_start_s = 0.0
+        max_start_s = 0.0
+    else:
+        auto_start_s = compute_auto_hook_start_from_rms(
+            rms,
+            frames_per_sec,
+            window_duration,
+            effective_duration,
+            audio_info.samplerate,
+            audio_info.frames,
+        )
+        max_start_s = _clamp_hook_start_to_native_frames(
+            max(0.0, effective_duration - window_duration),
+            window_duration,
+            effective_duration,
+            audio_info.samplerate,
+            audio_info.frames,
+        )
+    auto_end_s = round(min(effective_duration, auto_start_s + preview_window), 3)
+
+    result = {
+        "audio_path": str(audio_file),
+        "duration": round(float(effective_duration), 3),
+        "samplerate": int(audio_info.samplerate),
+        "channels": int(audio_info.channels),
+        "peaks": _downsample_envelope(y, num_bins),
+        "rms": _downsample_envelope(rms, num_bins),
+        "auto_hook_start_s": auto_start_s,
+        "auto_hook_end_s": auto_end_s,
+        "max_hook_start_s": max_start_s,
+        "window_duration": round(float(window_duration), 3),
+        "window_exceeds_audio": window_exceeds_audio,
+    }
+
+    if include_bpm:
+        try:
+            result["bpm"] = estimate_bpm_from_samples(y, sr)
+            result["bpm_error"] = None
+        except Exception as exc:
+            result["bpm"] = DEFAULT_TARGET_BPM
+            result["bpm_error"] = str(exc)
+
+    if return_rms_state:
+        result["_rms_state"] = {
+            "rms": rms,
+            "frames_per_sec": frames_per_sec,
+            "effective_duration": effective_duration,
+            "samplerate": int(audio_info.samplerate),
+            "total_frames": int(audio_info.frames),
+        }
+
+    return result
 
 
 def parse_file_patterns(value: str) -> list[str]:
@@ -511,14 +696,18 @@ def run_step_0_audio_analysis(
     dry_run: bool = False,
     output_dir: str | Path | None = None,
     full_song: bool = False,
+    hook_start_s: float | None = None,
 ) -> dict:
-    """Find a hook window, or analyze the whole song for a full-length timeline."""
+    """Find a hook window (auto RMS or manual start override), or analyze the full song."""
     dry_run = dry_run or is_dry_run()
     validate_slug(slug)
     print(f"\n[RUN] Step 0: Analyzing audio dynamics and transient beat markers for '{slug}'...")
     audio_file = Path(audio_path).resolve()
     _validate_audio_analysis_size(audio_file)
     bpm = _validate_bpm(target_bpm)
+    manual_hook_start = _validate_optional_hook_start(hook_start_s)
+    if full_song and manual_hook_start is not None:
+        raise ValueError("Manual hook start override cannot be combined with full-song mode.")
     if not full_song:
         window_duration = _validate_duration(window_duration)
 
@@ -547,32 +736,54 @@ def run_step_0_audio_analysis(
     hop_length = 512
     if full_song:
         window_duration = _validate_duration(math.floor(effective_duration * 1000) / 1000)
-        hook_start_s = 0.0
+        resolved_hook_start_s = 0.0
+        hook_mode = "full_song"
         print(f"[INFO] Full-song mode: using the complete {window_duration:.3f}s track.")
+    elif manual_hook_start is not None:
+        max_start_s = _clamp_hook_start_to_native_frames(
+            max(0.0, effective_duration - window_duration),
+            window_duration,
+            effective_duration,
+            audio_info.samplerate,
+            audio_info.frames,
+        )
+        if manual_hook_start > max_start_s + 1e-6:
+            raise ValueError(
+                f"Manual hook start ({manual_hook_start:.3f}s) exceeds maximum allowed start "
+                f"({max_start_s:.3f}s) for a {window_duration:.3f}s hook in "
+                f"{effective_duration:.3f}s audio."
+            )
+        resolved_hook_start_s = _clamp_hook_start_to_native_frames(
+            manual_hook_start,
+            window_duration,
+            effective_duration,
+            audio_info.samplerate,
+            audio_info.frames,
+        )
+        hook_mode = "manual"
+        print(
+            f"[INFO] Using manual hook start override: {resolved_hook_start_s:.3f}s "
+            f"(max allowed: {max_start_s:.3f}s)."
+        )
     else:
         print(f"[INFO] Computing RMS energy curve across {window_duration}s window...")
         frame_length = 2048
         rms = librosa.feature.rms(y=y, frame_length=frame_length, hop_length=hop_length)[0]
         frames_per_sec = sr / hop_length
-        window_frames = max(1, min(len(rms), int(window_duration * frames_per_sec)))
-
-        window_kernel = np.ones(window_frames)
-        integrated_energy = np.convolve(rms, window_kernel, mode="valid")
-
-        best_frame_idx = int(np.argmax(integrated_energy))
-        max_start_s = math.floor(max(0.0, effective_duration - window_duration) * 1000) / 1000
-        hook_start_s = min(round(float(best_frame_idx / frames_per_sec), 3), max_start_s)
-        native_trim_frames = int(window_duration * audio_info.samplerate)
-        while (
-            hook_start_s > 0.0
-            and int(hook_start_s * audio_info.samplerate) + native_trim_frames > audio_info.frames
-        ):
-            hook_start_s = max(0.0, round(hook_start_s - 0.001, 3))
-    hook_end_s = round(hook_start_s + window_duration, 3)
-    print(f"[SUCCESS] Hook window identified: {hook_start_s:.3f}s -> {hook_end_s:.3f}s ({window_duration:.1f}s window)")
+        resolved_hook_start_s = compute_auto_hook_start_from_rms(
+            rms,
+            frames_per_sec,
+            window_duration,
+            effective_duration,
+            audio_info.samplerate,
+            audio_info.frames,
+        )
+        hook_mode = "auto_rms"
+    hook_end_s = round(resolved_hook_start_s + window_duration, 3)
+    print(f"[SUCCESS] Hook window identified ({hook_mode}): {resolved_hook_start_s:.3f}s -> {hook_end_s:.3f}s ({window_duration:.1f}s window)")
 
     print(f"[INFO] Tracking beat transients (Target BPM ~{bpm})...")
-    hook_sample_start = int(hook_start_s * sr)
+    hook_sample_start = int(resolved_hook_start_s * sr)
     hook_sample_end = int(hook_end_s * sr)
     y_hook = y[hook_sample_start:hook_sample_end]
 
@@ -595,7 +806,7 @@ def run_step_0_audio_analysis(
     else:
         write_text_atomic(
             hook_file,
-            f"{hook_start_s:.3f}\n{hook_end_s:.3f}\n{window_duration:.3f}\n",
+            f"{resolved_hook_start_s:.3f}\n{hook_end_s:.3f}\n{window_duration:.3f}\n",
             encoding="utf-8",
         )
         write_text_atomic(
@@ -608,9 +819,10 @@ def run_step_0_audio_analysis(
 
     return {
         "slug": slug,
-        "hook_start_s": hook_start_s,
+        "hook_start_s": resolved_hook_start_s,
         "hook_end_s": hook_end_s,
         "duration": window_duration,
+        "hook_mode": hook_mode,
         "detected_bpm": tempo_val,
         "beats": relative_beats,
     }
@@ -1009,6 +1221,7 @@ def dry_run_pipeline(
     image_only: bool = False,
     full_song: bool = False,
     subtitle_path: str | Path | None = None,
+    hook_start_s: float | None = None,
 ) -> None:
     """Validate and print a pipeline plan without changing source or output files."""
     audio_file = Path(audio_path).resolve()
@@ -1016,6 +1229,9 @@ def dry_run_pipeline(
     _validate_audio_analysis_size(audio_file)
     _validate_bpm(target_bpm)
     duration = _validate_duration(duration)
+    manual_hook_start = _validate_optional_hook_start(hook_start_s)
+    if full_song and manual_hook_start is not None:
+        raise ValueError("Manual hook start override cannot be combined with full-song mode.")
     extensions = IMAGE_EXTENSIONS if image_only else VIDEO_EXTENSIONS
     video_files = select_render_files(
         render_root, include_patterns, exclude_patterns, extensions
@@ -1028,6 +1244,14 @@ def dry_run_pipeline(
     if full_song:
         duration = _validate_duration(audio_metadata["duration"])
         duration = math.floor(duration * 1000) / 1000
+    elif manual_hook_start is not None and audio_metadata.get("duration", 0) > 0:
+        max_start = max(0.0, float(audio_metadata["duration"]) - duration)
+        if manual_hook_start > max_start + 1e-3:
+            raise ValueError(
+                f"Manual hook start ({manual_hook_start:.3f}s) exceeds maximum allowed start "
+                f"({max_start:.3f}s) for a {duration:.3f}s hook in "
+                f"{float(audio_metadata['duration']):.3f}s audio."
+            )
     media_metadata = [probe_media(video_file) for video_file in video_files]
     if full_song and not image_only:
         for video_file, metadata in zip(video_files, media_metadata):
@@ -1051,6 +1275,14 @@ def dry_run_pipeline(
     )
     print(f"[DRY-RUN] Mode: {pipeline_mode}.")
     print(f"[DRY-RUN] Track: {slug}; target BPM: {target_bpm:g}; duration: {duration:g}s.")
+    if not full_song:
+        if manual_hook_start is not None:
+            print(
+                f"[DRY-RUN] Hook start: {manual_hook_start:.3f}s -> "
+                f"{manual_hook_start + duration:.3f}s (manual override)."
+            )
+        else:
+            print("[DRY-RUN] Hook start: auto (RMS energy peak window).")
     print(f"[DRY-RUN] Master audio: {audio_file.name}.")
     print(f"[DRY-RUN] Found {len(video_files)} source media file(s):")
     for index, (video_file, metadata) in enumerate(
@@ -1091,10 +1323,14 @@ def execute_pipeline(
     image_only: bool = False,
     full_song: bool = False,
     subtitle_path: str | Path | None = None,
+    hook_start_s: float | None = None,
 ) -> Path | None:
     output_path = _resolve_output_dir(output_dir)
     validate_slug(slug)
     dry_run = dry_run or is_dry_run()
+    manual_hook_start = _validate_optional_hook_start(hook_start_s)
+    if full_song and manual_hook_start is not None:
+        raise ValueError("Manual hook start override cannot be combined with full-song mode.")
     if full_song:
         _validate_audio_analysis_size(Path(audio_path).expanduser().resolve())
         audio_metadata = probe_media(audio_path)
@@ -1116,8 +1352,38 @@ def execute_pipeline(
             image_only,
             full_song,
             subtitle_path,
+            hook_start_s=manual_hook_start,
         )
         return None
+
+    if manual_hook_start is not None:
+        audio_file = Path(audio_path).expanduser().resolve()
+        _validate_audio_analysis_size(audio_file)
+        duration = _validate_duration(duration)
+        try:
+            audio_info = sf.info(str(audio_file))
+        except Exception as exc:
+            raise ValueError(
+                f"Master audio '{audio_file.name}' cannot be opened by SoundFile for 24-bit trimming: {exc}. "
+                "Convert the file to WAV, FLAC, MP3, or OGG."
+            ) from exc
+        native_duration = audio_info.frames / audio_info.samplerate if audio_info.samplerate > 0 else 0.0
+        if native_duration < duration:
+            raise ValueError(
+                f"Audio duration ({native_duration:.2f}s) is shorter than target window ({duration}s)."
+            )
+        max_start_s = _clamp_hook_start_to_native_frames(
+            max(0.0, native_duration - duration),
+            duration,
+            native_duration,
+            audio_info.samplerate,
+            audio_info.frames,
+        )
+        if manual_hook_start > max_start_s + 1e-6:
+            raise ValueError(
+                f"Manual hook start ({manual_hook_start:.3f}s) exceeds maximum allowed start "
+                f"({max_start_s:.3f}s) for a {duration:.3f}s hook in {native_duration:.3f}s audio."
+            )
 
     if subtitle_path:
         if full_song:
@@ -1151,6 +1417,7 @@ def execute_pipeline(
             window_duration=duration,
             output_dir=output_path,
             full_song=full_song,
+            hook_start_s=manual_hook_start,
         )
         if full_song and analysis_result:
             duration = analysis_result["duration"]
@@ -1309,17 +1576,35 @@ def cli_bootstrap() -> argparse.Namespace:
 
 class HMSMasterGUI(tk.Tk):
     def __init__(
-        self, dry_run: bool = False, output_dir: str | Path | None = None
+        self,
+        dry_run: bool = False,
+        output_dir: str | Path | None = None,
+        preferences_store: StudioPreferencesStore | None = None,
     ):
         super().__init__()
+        self._prefs_store = preferences_store or StudioPreferencesStore()
+        saved_prefs = self._prefs_store.load()
         self.initial_dry_run = dry_run
-        self.initial_output_dir = _resolve_output_dir(output_dir)
+        if output_dir is not None:
+            self.initial_output_dir = _resolve_output_dir(output_dir)
+        elif saved_prefs.get("output_dir"):
+            self.initial_output_dir = Path(saved_prefs["output_dir"])
+        else:
+            self.initial_output_dir = _resolve_output_dir(None)
+        self.initial_renders_dir = (
+            saved_prefs["renders_dir"]
+            if saved_prefs.get("renders_dir")
+            else str(Path("C:/renders").resolve())
+        )
+        self.initial_duration = str(saved_prefs.get("duration") or "40.0")
+        self.initial_exclude_patterns = str(saved_prefs.get("exclude_patterns") or "")
         self._audio_selection_generation = 0
         self._bpm_estimation_pending = False
         self._pipeline_running = False
-        self.title("HMS v3.17 - 337 West Productions")
+        self.title("HMS v3.18 - 337 West Productions")
         self.geometry("960x740")
         self.minsize(800, 580)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         icon_candidate = Path(__file__).resolve().parent / "337west_icon.ico"
         if icon_candidate.is_file():
             try:
@@ -1341,7 +1626,7 @@ class HMSMasterGUI(tk.Tk):
             sys.stdout = SafeLogRedirector(self.console_text, sys.__stdout__)
             sys.stderr = SafeLogRedirector(self.console_text, sys.__stderr__)
 
-        print("[INFO] HMS v3.17 Hook Video Console ready (24.0 fps | 1080p | 40.000s timeline standard).")
+        print("[INFO] HMS v3.18 Hook Video Console ready (24.0 fps | 1080p | 40.000s timeline standard).")
 
     def _setup_styles(self):
         style = ttk.Style(self)
@@ -1351,7 +1636,7 @@ class HMSMasterGUI(tk.Tk):
         style.configure("Header.TLabel", font=("Consolas", 12, "bold"), foreground=self.accent_color)
 
     def _create_widgets(self):
-        header = ttk.Label(self, text="HMS v3.17 :: HOOK VIDEO CONSOLE", style="Header.TLabel")
+        header = ttk.Label(self, text="HMS v3.18 :: HOOK VIDEO CONSOLE", style="Header.TLabel")
         header.pack(pady=(12, 6))
 
         param_frame = tk.LabelFrame(self, text=" Project Configuration ", bg=self.bg_color, fg=self.accent_color, font=("Consolas", 10, "bold"))
@@ -1364,7 +1649,7 @@ class HMSMasterGUI(tk.Tk):
         tk.Button(param_frame, text="Browse Audio", command=self._browse_audio, bg=self.btn_bg, fg=self.fg_color).grid(row=0, column=2, padx=6, pady=4)
 
         tk.Label(param_frame, text="Renders Dir:", bg=self.bg_color, fg=self.fg_color, font=("Consolas", 9)).grid(row=1, column=0, sticky="w", padx=8, pady=4)
-        self.renders_var = tk.StringVar(value=str(Path("C:/renders").resolve()))
+        self.renders_var = tk.StringVar(value=self.initial_renders_dir)
         self.renders_entry = tk.Entry(param_frame, textvariable=self.renders_var, width=65, bg=self.panel_color, fg=self.fg_color, insertbackground=self.fg_color)
         self.renders_entry.grid(row=1, column=1, padx=4, pady=4)
         tk.Button(param_frame, text="Browse Folder", command=self._browse_renders, bg=self.btn_bg, fg=self.fg_color).grid(row=1, column=2, padx=6, pady=4)
@@ -1406,7 +1691,7 @@ class HMSMasterGUI(tk.Tk):
             fg=self.fg_color,
             font=("Consolas", 9),
         ).grid(row=4, column=0, sticky="w", padx=8, pady=4)
-        self.exclude_var = tk.StringVar(value="")
+        self.exclude_var = tk.StringVar(value=self.initial_exclude_patterns)
         tk.Entry(
             param_frame,
             textvariable=self.exclude_var,
@@ -1447,8 +1732,13 @@ class HMSMasterGUI(tk.Tk):
         self.bpm_entry.pack(side="left", padx=(4, 16))
 
         tk.Label(meta_subframe, text="Duration (s):", bg=self.bg_color, fg=self.fg_color, font=("Consolas", 9)).pack(side="left")
-        self.duration_var = tk.StringVar(value="40.0")
+        self.duration_var = tk.StringVar(value=self.initial_duration)
         tk.Entry(meta_subframe, textvariable=self.duration_var, width=8, bg=self.panel_color, fg=self.fg_color).pack(side="left", padx=(4, 16))
+
+        tk.Label(meta_subframe, text="Hook Start (s):", bg=self.bg_color, fg=self.fg_color, font=("Consolas", 9)).pack(side="left")
+        self.hook_start_var = tk.StringVar(value="")
+        tk.Entry(meta_subframe, textvariable=self.hook_start_var, width=8, bg=self.panel_color, fg=self.fg_color).pack(side="left", padx=(4, 4))
+        tk.Label(meta_subframe, text="(blank=Auto)", bg=self.bg_color, fg="#aaaaaa", font=("Consolas", 8)).pack(side="left")
 
         ctrl_frame = tk.LabelFrame(self, text=" Pipeline Execution ", bg=self.bg_color, fg=self.accent_color, font=("Consolas", 10, "bold"))
         ctrl_frame.pack(fill="x", padx=15, pady=6)
@@ -1640,6 +1930,7 @@ class HMSMasterGUI(tk.Tk):
         output_var = self.__dict__.get("output_var")
         include_var = self.__dict__.get("include_var")
         exclude_var = self.__dict__.get("exclude_var")
+        hook_start_var = self.__dict__.get("hook_start_var")
         return {
             "audio_path": self.audio_var.get().strip(),
             "renders_path": self.renders_var.get().strip(),
@@ -1647,6 +1938,7 @@ class HMSMasterGUI(tk.Tk):
             "slug": self.slug_var.get().strip(),
             "bpm": self.bpm_var.get().strip(),
             "duration": self.duration_var.get().strip(),
+            "hook_start": hook_start_var.get().strip() if hook_start_var is not None else "",
             "dry_run": bool(dry_run_var.get()) if dry_run_var is not None else False,
             "include_patterns": parse_file_patterns(include_var.get()) if include_var is not None else [],
             "exclude_patterns": parse_file_patterns(exclude_var.get()) if exclude_var is not None else [],
@@ -1662,6 +1954,26 @@ class HMSMasterGUI(tk.Tk):
             "subtitle_path": subtitle_var.get().strip() if subtitle_var is not None else "",
         }
 
+    def _persist_preferences(self) -> None:
+        store = self.__dict__.get("_prefs_store")
+        if store is None:
+            return
+        try:
+            store.save(
+                {
+                    "renders_dir": self.renders_var.get().strip(),
+                    "output_dir": self.output_var.get().strip(),
+                    "duration": self.duration_var.get().strip(),
+                    "exclude_patterns": self.exclude_var.get().strip(),
+                }
+            )
+        except Exception as exc:
+            logger.warning("Unable to persist Tkinter preferences: %s", exc)
+
+    def _on_close(self) -> None:
+        self._persist_preferences()
+        self.destroy()
+
     def _browse_renders(self):
         folder_path = filedialog.askdirectory(
             initialdir=self.renders_var.get() or str(Path.cwd())
@@ -1670,6 +1982,7 @@ class HMSMasterGUI(tk.Tk):
             render_root = Path(folder_path).expanduser().resolve()
             self.renders_var.set(str(render_root))
             self.include_var.set("")
+            self._persist_preferences()
             print(f"[INFO] Renders directory selected: {render_root}")
             self._choose_render_clips(render_root)
 
@@ -1723,6 +2036,7 @@ class HMSMasterGUI(tk.Tk):
         )
         if folder_path:
             self.output_var.set(folder_path)
+            self._persist_preferences()
             print(f"[INFO] Output directory selected: {folder_path}")
 
     def _start_complete_pipeline(self):
@@ -1772,6 +2086,7 @@ class HMSMasterGUI(tk.Tk):
                 if full_song
                 else _validate_duration(state["duration"])
             )
+            hook_start_s = _validate_optional_hook_start(state.get("hook_start"))
 
             if not audio_path:
                 print("[ERROR] Please select a master audio file.")
@@ -1798,6 +2113,7 @@ class HMSMasterGUI(tk.Tk):
                 image_only=image_only,
                 full_song=full_song,
                 subtitle_path=subtitle_path,
+                hook_start_s=hook_start_s,
             )
             if xml_path:
                 print("Ready for DaVinci Resolve import (Ctrl + Shift + I).")
@@ -1882,6 +2198,7 @@ class HMSMasterGUI(tk.Tk):
                     dry_run=dry_run,
                     output_dir=output_dir,
                     full_song=full_song,
+                    hook_start_s=_validate_optional_hook_start(state.get("hook_start")),
                 )
             elif step_idx == 1:
                 if image_only:
@@ -2083,8 +2400,35 @@ def run_selftest() -> bool:
                 output_dir=out_dir,
             )
             assert analysis["hook_start_s"] + 4.0 <= audio_len_s + 1e-6
+            assert analysis["hook_mode"] == "auto_rms"
             trimmed = run_step_2_audio_trimmer(str(audio_wav), "demo", output_dir=out_dir)
             assert trimmed.is_file() and trimmed.stat().st_size > 44
+
+            # 1b. Verify waveform analysis & manual hook start override + bounds rejection.
+            waveform = analyze_audio_waveform(str(audio_wav), window_duration=4.0, num_bins=64)
+            assert len(waveform["peaks"]) == 64 and len(waveform["rms"]) == 64
+            assert abs(waveform["auto_hook_start_s"] - analysis["hook_start_s"]) <= 0.002
+            manual = run_step_0_audio_analysis(
+                str(audio_wav),
+                "demo_manual",
+                target_bpm=120.0,
+                window_duration=4.0,
+                output_dir=out_dir,
+                hook_start_s=1.25,
+            )
+            assert manual["hook_mode"] == "manual" and abs(manual["hook_start_s"] - 1.25) < 1e-6
+            try:
+                run_step_0_audio_analysis(
+                    str(audio_wav),
+                    "demo_oob",
+                    target_bpm=120.0,
+                    window_duration=4.0,
+                    output_dir=out_dir,
+                    hook_start_s=8.5,
+                )
+                raise AssertionError("Expected out-of-bounds manual hook start to fail")
+            except ValueError:
+                pass
 
             # 2. Verify unsupported .m4a extension is rejected before any mutation.
             fake_m4a = root / "song.m4a"

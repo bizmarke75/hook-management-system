@@ -7,15 +7,21 @@ import inspect
 import logging
 import math
 import os
+import re
+import secrets
 import sys
 import tempfile
 import threading
 import traceback
 from collections import deque
+from fractions import Fraction
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from hms_manifest import ManifestStore
+from hms_manifest import ManifestStore, StudioPreferencesStore
 from hms_metadata import probe_media
 from hms_safety import RollbackStore, set_dry_run
 
@@ -23,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 WEB_UI_FILENAME = "hms_web_ui.html"
 ICON_FILENAME = "337west_icon.ico"
-WINDOW_TITLE = "HMS v3.17 - 337 West Productions"
+WINDOW_TITLE = "HMS v3.18 - 337 West Productions"
 WINDOW_BG_HEX = "#090b10"
 
 
@@ -121,6 +127,217 @@ class _StreamTee:
             self._original.flush()
 
 
+_AUDIO_MIME_TYPES = {
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+}
+
+_RANGE_HEADER_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+_CLIENT_DISCONNECT_WINERRORS = {10053, 10054}
+
+
+class _QuietAudioHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that silences expected browser seek/abort disconnects."""
+
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _, exc_value, _ = sys.exc_info()
+        if isinstance(
+            exc_value,
+            (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError),
+        ):
+            return
+        if isinstance(exc_value, OSError) and getattr(exc_value, "winerror", None) in _CLIENT_DISCONNECT_WINERRORS:
+            return
+        logger.debug("Audio preview server error from %s: %s", client_address, exc_value)
+
+
+class _LocalAudioPreviewServer:
+    """Loopback-only HTTP byte-range server for auditioning the active audio file."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._token = secrets.token_urlsafe(16)
+        self._audio_path: Path | None = None
+        self._version = 0
+        self._server: _QuietAudioHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def _ensure_started(self) -> int:
+        if self._server is not None:
+            return int(self._server.server_address[1])
+
+        parent = self
+
+        class _AudioHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def handle(self) -> None:
+                try:
+                    super().handle()
+                except (
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    ConnectionAbortedError,
+                    TimeoutError,
+                ):
+                    return
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) in _CLIENT_DISCONNECT_WINERRORS:
+                        return
+                    raise
+
+            def _serve(self, send_body: bool) -> None:
+                self.close_connection = True
+                parsed = urlparse(self.path)
+                expected_path = f"/audio/{parent._token}"
+                if parsed.path != expected_path:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+                    return
+
+                with parent._lock:
+                    audio_path = parent._audio_path
+
+                if audio_path is None or not audio_path.is_file():
+                    self.send_error(HTTPStatus.NOT_FOUND, "No audio selected")
+                    return
+
+                try:
+                    file_size = audio_path.stat().st_size
+                except OSError:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Audio unreadable")
+                    return
+
+                mime_type = _AUDIO_MIME_TYPES.get(
+                    audio_path.suffix.lower(), "application/octet-stream"
+                )
+                range_header = (self.headers.get("Range") or "").strip()
+                start = 0
+                end = max(0, file_size - 1)
+                status = HTTPStatus.OK
+
+                if range_header:
+                    match = _RANGE_HEADER_RE.match(range_header)
+                    if not match or file_size <= 0:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{file_size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    raw_start, raw_end = match.groups()
+                    if raw_start == "" and raw_end == "":
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{file_size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if raw_start == "":
+                        suffix_len = int(raw_end)
+                        start = max(0, file_size - suffix_len)
+                        end = file_size - 1
+                    else:
+                        start = int(raw_start)
+                        end = int(raw_end) if raw_end else file_size - 1
+                        end = min(end, file_size - 1)
+                    if start >= file_size or start > end:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{file_size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    status = HTTPStatus.PARTIAL_CONTENT
+
+                content_length = (end - start + 1) if file_size > 0 else 0
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", mime_type)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("Content-Length", str(content_length))
+                    if status == HTTPStatus.PARTIAL_CONTENT:
+                        self.send_header(
+                            "Content-Range", f"bytes {start}-{end}/{file_size}"
+                        )
+                    self.end_headers()
+
+                    if send_body and content_length > 0:
+                        remaining = content_length
+                        with open(audio_path, "rb") as handle:
+                            handle.seek(start)
+                            while remaining > 0:
+                                chunk = handle.read(min(65536, remaining))
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                                remaining -= len(chunk)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    return
+
+            def do_GET(self) -> None:
+                self._serve(send_body=True)
+
+            def do_HEAD(self) -> None:
+                self._serve(send_body=False)
+
+        server = _QuietAudioHTTPServer(("127.0.0.1", 0), _AudioHandler)
+        thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.25},
+            daemon=True,
+        )
+        thread.start()
+        self._server = server
+        self._thread = thread
+        return int(server.server_address[1])
+
+    def set_audio_path(self, audio_path: Path | None) -> str:
+        """Bind the active audio file and return its local loopback preview URL."""
+        with self._lock:
+            self._audio_path = audio_path
+            self._version += 1
+            version = self._version
+        if audio_path is None or not audio_path.is_file():
+            return ""
+        port = self._ensure_started()
+        return f"http://127.0.0.1:{port}/audio/{self._token}?v={version}"
+
+    def close(self) -> None:
+        """Shut down the loopback audio preview server cleanly."""
+        server = self._server
+        self._server = None
+        self._thread = None
+        if server is not None:
+            try:
+                server.shutdown()
+                server.server_close()
+            except OSError:
+                pass
+
+
+def _format_fps_display(fps_value: Any) -> str:
+    """Format an ffprobe rational or numeric FPS value into a compact studio label."""
+    if fps_value is None:
+        return "?"
+    try:
+        fps_float = float(Fraction(str(fps_value).strip()))
+    except (ValueError, ZeroDivisionError):
+        return str(fps_value)
+    if fps_float <= 0:
+        return "?"
+    rounded_int = round(fps_float)
+    if abs(fps_float - rounded_int) < 0.01:
+        return str(rounded_int)
+    return f"{fps_float:.2f}".rstrip("0").rstrip(".")
+
+
 class HMSWebBridge:
     """PyWebView JS API bridge backed by the core HMS pipeline and recovery modules."""
 
@@ -130,14 +347,43 @@ class HMSWebBridge:
         output_dir: str | Path | None = None,
         root_dir: Path | None = None,
         log_capture: WebLogCapture | None = None,
+        preferences_store: StudioPreferencesStore | None = None,
     ) -> None:
         import hms_master_gui as hms_core
 
         self._core = hms_core
         self._root_dir = root_dir.resolve() if root_dir is not None else None
+        if preferences_store is not None:
+            self._prefs = preferences_store
+        elif self._root_dir is not None:
+            self._prefs = StudioPreferencesStore(
+                settings_path=self._root_dir / ".hms_settings.json"
+            )
+        else:
+            self._prefs = StudioPreferencesStore()
+
+        saved_prefs = self._prefs.load()
         self._initial_dry_run = bool(dry_run)
-        self._initial_output_dir = str(hms_core._resolve_output_dir(output_dir))
-        self._initial_renders_dir = str(Path("C:/renders").resolve())
+        self._explicit_output_dir = output_dir is not None
+        if output_dir is not None:
+            self._initial_output_dir = str(hms_core._resolve_output_dir(output_dir))
+        elif saved_prefs.get("output_dir"):
+            self._initial_output_dir = str(saved_prefs["output_dir"])
+        else:
+            self._initial_output_dir = str(hms_core._resolve_output_dir(None))
+        self._initial_renders_dir = (
+            str(saved_prefs["renders_dir"])
+            if saved_prefs.get("renders_dir")
+            else str(Path("C:/renders").resolve())
+        )
+        self._initial_duration = str(saved_prefs.get("duration") or "40.0")
+        self._initial_exclude_patterns = str(saved_prefs.get("exclude_patterns") or "")
+        self._initial_window_width = int(
+            saved_prefs.get("window_width", StudioPreferencesStore.DEFAULT_WINDOW_WIDTH)
+        )
+        self._initial_window_height = int(
+            saved_prefs.get("window_height", StudioPreferencesStore.DEFAULT_WINDOW_HEIGHT)
+        )
         self._icon_path = resolve_asset_path(ICON_FILENAME)
         self._icon_data_url = _load_icon_data_url(self._icon_path)
         self._log_capture = log_capture or WebLogCapture()
@@ -148,8 +394,17 @@ class HMSWebBridge:
         self._bpm_pending = False
         self._audio_selection_generation = 0
         self._bpm_applied_generation = 0
+        self._waveform_generation = 0
         self._selected_audio_path = ""
         self._estimated_bpm = f"{hms_core.DEFAULT_TARGET_BPM:.1f}"
+        self._waveform_payload: dict[str, Any] | None = None
+        self._cached_rms_state: dict[str, Any] | None = None
+        self._probe_cache: dict[tuple[str, int, int], dict[str, Any]] = {}
+        self._audio_preview_server = _LocalAudioPreviewServer()
+
+    def close(self) -> None:
+        """Release background resources owned by the Web-DAW bridge."""
+        self._audio_preview_server.close()
 
     def attach_window(self, window: Any) -> None:
         """Attach the live PyWebView window used for native OS file dialogs."""
@@ -169,19 +424,155 @@ class HMSWebBridge:
         return getattr(webview, "OPEN_DIALOG"), getattr(webview, "FOLDER_DIALOG")
 
     def get_initial_state(self) -> dict[str, Any]:
-        """Return initial UI form values and bundled 337 West icon badge."""
+        """Return initial UI form values, persisted studio prefs, and bundled icon badge."""
         return {
             "renders_dir": self._initial_renders_dir,
             "output_dir": self._initial_output_dir,
             "slug": "paper_dolls",
             "bpm": f"{self._core.DEFAULT_TARGET_BPM:.1f}",
-            "duration": "40.0",
+            "duration": self._initial_duration,
+            "exclude_patterns": self._initial_exclude_patterns,
+            "hook_start": "",
             "dry_run": self._initial_dry_run,
             "icon_data_url": self._icon_data_url,
         }
 
+    def save_preferences(self, updates: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Persist updated studio preferences atomically to disk."""
+        try:
+            saved = self._prefs.save(updates or {})
+            return {"ok": True, "preferences": saved}
+        except Exception as exc:
+            logger.warning("Failed to save HMS preferences: %s", exc)
+            return {"ok": False, "error": str(exc)}
+
+    def reset_preferences(self) -> dict[str, Any]:
+        """Clear persisted studio preferences and return factory defaults."""
+        defaults = self._prefs.reset()
+        default_renders = str(Path("C:/renders").resolve())
+        default_output = str(self._core._resolve_output_dir(None))
+        self._log("[INFO] Studio preferences reset to factory defaults.")
+        return {
+            "ok": True,
+            "renders_dir": default_renders,
+            "output_dir": default_output,
+            "duration": defaults["duration"],
+            "exclude_patterns": defaults["exclude_patterns"],
+        }
+
+    def _probe_clip_cached(self, clip_path: Path) -> dict[str, Any]:
+        stat = clip_path.stat()
+        cache_key = (str(clip_path), int(stat.st_mtime_ns), int(stat.st_size))
+        with self._state_lock:
+            cached = self._probe_cache.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+        meta = probe_media(clip_path)
+        with self._state_lock:
+            if len(self._probe_cache) > 512:
+                self._probe_cache.clear()
+            self._probe_cache[cache_key] = dict(meta)
+        return meta
+
+    def inspect_render_clips(
+        self,
+        renders_dir: str = "",
+        include_patterns: str = "",
+        exclude_patterns: str = "",
+    ) -> dict[str, Any]:
+        """Resolve included video clips in exact execution order and probe their metadata."""
+        includes = self._core.parse_file_patterns(str(include_patterns or ""))
+        excludes = self._core.parse_file_patterns(str(exclude_patterns or ""))
+        if not includes:
+            return {
+                "ok": True,
+                "clips": [],
+                "clip_count": 0,
+                "total_duration": 0.0,
+                "error_count": 0,
+                "error": None,
+            }
+        cleaned_dir = str(renders_dir or "").strip()
+        if not cleaned_dir:
+            return {
+                "ok": False,
+                "clips": [],
+                "clip_count": 0,
+                "total_duration": 0.0,
+                "error_count": 0,
+                "error": "Select a Renders Dir first.",
+            }
+        try:
+            selected = self._core.select_render_files(
+                cleaned_dir,
+                includes,
+                excludes,
+                self._core.VIDEO_EXTENSIONS,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "clips": [],
+                "clip_count": 0,
+                "total_duration": 0.0,
+                "error_count": 0,
+                "error": str(exc),
+            }
+
+        clips: list[dict[str, Any]] = []
+        total_duration = 0.0
+        error_count = 0
+        for idx, clip_path in enumerate(selected, start=1):
+            target_name = f"shot{idx}{clip_path.suffix.lower()}"
+            try:
+                meta = self._probe_clip_cached(clip_path)
+                if not meta.get("has_video"):
+                    raise ValueError("No video stream found")
+                clip_dur = max(0.0, float(meta.get("duration") or 0.0))
+                total_duration += clip_dur
+                clips.append(
+                    {
+                        "index": idx,
+                        "name": clip_path.name,
+                        "target_name": target_name,
+                        "path": str(clip_path),
+                        "duration": round(clip_dur, 2),
+                        "width": int(meta.get("width") or 0),
+                        "height": int(meta.get("height") or 0),
+                        "fps": _format_fps_display(meta.get("fps")),
+                        "has_audio": bool(meta.get("has_audio")),
+                        "error": None,
+                    }
+                )
+            except Exception as exc:
+                error_count += 1
+                clips.append(
+                    {
+                        "index": idx,
+                        "name": clip_path.name,
+                        "target_name": target_name,
+                        "path": str(clip_path),
+                        "duration": 0.0,
+                        "width": 0,
+                        "height": 0,
+                        "fps": "?",
+                        "has_audio": False,
+                        "error": str(exc),
+                    }
+                )
+
+        return {
+            "ok": True,
+            "renders_dir": str(Path(cleaned_dir).expanduser().resolve()),
+            "clips": clips,
+            "clip_count": len(clips),
+            "total_duration": round(total_duration, 2),
+            "error_count": error_count,
+            "error": None,
+        }
+
     def poll_state(self, cursor: int = 0) -> dict[str, Any]:
-        """Return buffered diagnostic logs and live worker/BPM status."""
+        """Return buffered diagnostic logs, waveform data, and live worker/BPM status."""
         logs, next_cursor = self._log_capture.read_since(int(cursor))
         with self._state_lock:
             return {
@@ -191,15 +582,28 @@ class HMSWebBridge:
                 "bpm_pending": self._bpm_pending,
                 "bpm_applied_generation": self._bpm_applied_generation,
                 "estimated_bpm": self._estimated_bpm,
+                "waveform_generation": self._waveform_generation,
+                "waveform": self._waveform_payload,
             }
 
     def clear_logs(self) -> dict[str, Any]:
         """Clear the in-memory log ring buffer."""
         return {"ok": True, "next_cursor": self._log_capture.clear()}
 
-    def _select_audio_path(self, file_path: str) -> dict[str, Any]:
-        """Register a newly selected audio path and trigger background BPM estimation."""
+    def _parse_window_duration_or_default(self, raw_duration: Any) -> float:
+        try:
+            return self._core._validate_duration(float(str(raw_duration).strip()))
+        except Exception:
+            return 40.0
+
+    def _select_audio_path(
+        self,
+        file_path: str,
+        current_duration: str | float = "40.0",
+    ) -> dict[str, Any]:
+        """Register a newly selected audio path and trigger background BPM + waveform analysis."""
         derived_slug = self._core.derive_slug_from_audio(file_path)
+        window_duration = self._parse_window_duration_or_default(current_duration)
         self._log(
             f"[INFO] Audio source selected: {Path(file_path).name} "
             f"(Derived slug: '{derived_slug}')"
@@ -210,10 +614,12 @@ class HMSWebBridge:
             self._selected_audio_path = str(Path(file_path).expanduser().resolve())
             self._bpm_pending = True
             self._estimated_bpm = f"{self._core.DEFAULT_TARGET_BPM:.1f}"
-        self._log("[INFO] Estimating BPM for the newly selected audio...")
+            self._waveform_payload = None
+            self._cached_rms_state = None
+        self._log("[INFO] Analyzing waveform, auto RMS hook window, and BPM...")
         threading.Thread(
             target=self._estimate_bpm_worker,
-            args=(file_path, generation),
+            args=(file_path, generation, window_duration),
             daemon=True,
         ).start()
         return {
@@ -224,15 +630,55 @@ class HMSWebBridge:
             "generation": generation,
         }
 
-    def _estimate_bpm_worker(self, audio_path: str, generation: int) -> None:
-        try:
-            tempo = self._core.estimate_audio_bpm(audio_path)
-            error_message = None
-        except Exception as error:
-            tempo = self._core.DEFAULT_TARGET_BPM
-            error_message = str(error)
+    def _estimate_bpm_worker(
+        self,
+        audio_path: str,
+        generation: int,
+        window_duration: float = 40.0,
+    ) -> None:
+        waveform_payload: dict[str, Any] | None = None
+        rms_state: dict[str, Any] | None = None
+        resolved_file = Path(audio_path).expanduser().resolve()
+        bpm_fn = self._core.estimate_audio_bpm
+        bpm_is_patched = getattr(bpm_fn, "__module__", "") != self._core.__name__
 
-        resolved_path = str(Path(audio_path).expanduser().resolve())
+        if bpm_is_patched:
+            try:
+                tempo = bpm_fn(audio_path)
+                error_message = None
+            except Exception as error:
+                tempo = self._core.DEFAULT_TARGET_BPM
+                error_message = str(error)
+        else:
+            try:
+                analysis = self._core.analyze_audio_waveform(
+                    audio_path,
+                    window_duration=window_duration,
+                    num_bins=240,
+                    include_bpm=True,
+                    return_rms_state=True,
+                )
+                rms_state = analysis.pop("_rms_state", None)
+                tempo = float(analysis.pop("bpm", self._core.DEFAULT_TARGET_BPM))
+                error_message = analysis.pop("bpm_error", None)
+                try:
+                    audio_url = self._audio_preview_server.set_audio_path(resolved_file)
+                except OSError as exc:
+                    logger.warning("Audio preview server unavailable: %s", exc)
+                    audio_url = ""
+                analysis["audio_url"] = audio_url
+                analysis["audio_name"] = resolved_file.name
+                waveform_payload = analysis
+            except Exception as waveform_error:
+                logger.warning("Waveform preview analysis failed for %s: %s", audio_path, waveform_error)
+                try:
+                    tempo = bpm_fn(audio_path)
+                    error_message = None
+                except Exception as error:
+                    tempo = self._core.DEFAULT_TARGET_BPM
+                    error_message = str(error)
+
+        resolved_path = str(resolved_file)
         with self._state_lock:
             if (
                 generation != self._audio_selection_generation
@@ -242,6 +688,10 @@ class HMSWebBridge:
             self._estimated_bpm = f"{tempo:.2f}"
             self._bpm_applied_generation = generation
             self._bpm_pending = False
+            if waveform_payload is not None:
+                self._waveform_payload = waveform_payload
+                self._cached_rms_state = rms_state
+                self._waveform_generation = generation
 
         if error_message:
             self._log(
@@ -251,9 +701,21 @@ class HMSWebBridge:
             )
         else:
             self._log(f"[SUCCESS] Estimated Target BPM for this audio: {tempo:.2f}.")
+        if waveform_payload is not None:
+            if waveform_payload.get("window_exceeds_audio"):
+                self._log(
+                    f"[WARN] Track duration ({waveform_payload['duration']:.2f}s) is shorter than "
+                    f"Hook Length ({waveform_payload['window_duration']:.1f}s); lower Hook Length before running."
+                )
+            else:
+                self._log(
+                    f"[INFO] Auto RMS hook preview: {waveform_payload['auto_hook_start_s']:.3f}s -> "
+                    f"{waveform_payload['auto_hook_end_s']:.3f}s "
+                    f"(track total {waveform_payload['duration']:.2f}s)."
+                )
 
-    def browse_audio(self) -> dict[str, Any]:
-        """Open a native file picker for master audio and start BPM estimation."""
+    def browse_audio(self, current_duration: str = "40.0") -> dict[str, Any]:
+        """Open a native file picker for master audio and start waveform + BPM analysis."""
         if self._window is None:
             return {"ok": False, "error": "GUI window is not attached."}
         open_dialog, _ = self._dialog_constants()
@@ -265,7 +727,82 @@ class HMSWebBridge:
         if not selection:
             return {"ok": False}
         file_path = str(selection[0])
-        return self._select_audio_path(file_path)
+        return self._select_audio_path(file_path, current_duration=current_duration)
+
+    def load_audio_path(
+        self,
+        file_path: str,
+        current_duration: str = "40.0",
+    ) -> dict[str, Any]:
+        """Load waveform and BPM for a manually typed/pasted audio path."""
+        cleaned = str(file_path or "").strip()
+        if not cleaned:
+            return {"ok": False, "error": "Audio path is empty."}
+        resolved = Path(cleaned).expanduser().resolve()
+        if not resolved.is_file():
+            return {"ok": False, "error": f"Audio file not found: {resolved}"}
+        with self._state_lock:
+            if str(resolved) == self._selected_audio_path and (
+                self._bpm_pending or self._waveform_payload is not None
+            ):
+                return {"ok": True, "unchanged": True}
+        return self._select_audio_path(str(resolved), current_duration=current_duration)
+
+    def recalculate_auto_hook(self, window_duration: str | float) -> dict[str, Any]:
+        """Recompute auto RMS hook bounds from cached RMS data when Hook Length changes."""
+        try:
+            duration = self._core._validate_duration(float(str(window_duration).strip()))
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+        with self._state_lock:
+            rms_state = self._cached_rms_state
+            waveform = dict(self._waveform_payload) if self._waveform_payload else None
+
+        if rms_state is None or waveform is None:
+            return {"ok": False, "error": "No analyzed audio waveform is loaded."}
+
+        effective_duration = float(rms_state["effective_duration"])
+        window_exceeds_audio = effective_duration < duration
+        preview_window = min(duration, effective_duration) if effective_duration > 0 else 0.0
+        if window_exceeds_audio:
+            auto_start_s = 0.0
+            max_start_s = 0.0
+        else:
+            auto_start_s = self._core.compute_auto_hook_start_from_rms(
+                rms_state["rms"],
+                rms_state["frames_per_sec"],
+                duration,
+                effective_duration,
+                rms_state["samplerate"],
+                rms_state["total_frames"],
+            )
+            max_start_s = self._core._clamp_hook_start_to_native_frames(
+                max(0.0, effective_duration - duration),
+                duration,
+                effective_duration,
+                rms_state["samplerate"],
+                rms_state["total_frames"],
+            )
+        auto_end_s = round(min(effective_duration, auto_start_s + preview_window), 3)
+
+        waveform["auto_hook_start_s"] = auto_start_s
+        waveform["auto_hook_end_s"] = auto_end_s
+        waveform["max_hook_start_s"] = max_start_s
+        waveform["window_duration"] = round(duration, 3)
+        waveform["window_exceeds_audio"] = window_exceeds_audio
+
+        with self._state_lock:
+            self._waveform_payload = waveform
+
+        return {
+            "ok": True,
+            "auto_hook_start_s": auto_start_s,
+            "auto_hook_end_s": auto_end_s,
+            "max_hook_start_s": max_start_s,
+            "window_duration": round(duration, 3),
+            "window_exceeds_audio": window_exceeds_audio,
+        }
 
     def browse_renders(
         self,
@@ -281,6 +818,7 @@ class HMSWebBridge:
         if not selection:
             return {"ok": False}
         render_root = Path(selection[0]).expanduser().resolve()
+        self.save_preferences({"renders_dir": str(render_root)})
         self._log(f"[INFO] Renders directory selected: {render_root}")
         clips_res = self.choose_render_clips(str(render_root), media_mode)
         return {
@@ -346,6 +884,7 @@ class HMSWebBridge:
         if not selection:
             return {"ok": False}
         output_path = str(Path(selection[0]).expanduser().resolve())
+        self.save_preferences({"output_dir": output_path})
         self._log(f"[INFO] Output directory selected: {output_path}")
         return {"ok": True, "output_dir": output_path}
 
@@ -399,6 +938,7 @@ class HMSWebBridge:
             "slug": str(payload.get("slug", "")).strip(),
             "bpm": str(payload.get("bpm", "")).strip(),
             "duration": str(payload.get("duration", "")).strip(),
+            "hook_start": str(payload.get("hook_start", "")).strip(),
             "dry_run": bool(payload.get("dry_run", False)),
             "include_patterns": self._core.parse_file_patterns(
                 str(payload.get("include_patterns", ""))
@@ -442,6 +982,9 @@ class HMSWebBridge:
                 if state["full_song"]
                 else self._core._validate_duration(state["duration"])
             )
+            hook_start_s = self._core._validate_optional_hook_start(
+                state.get("hook_start")
+            )
             subtitle_path = None
             if state["include_subtitles"]:
                 if not state["subtitle_path"]:
@@ -463,6 +1006,7 @@ class HMSWebBridge:
                 image_only=state["image_only"],
                 full_song=state["full_song"],
                 subtitle_path=subtitle_path,
+                hook_start_s=hook_start_s,
             )
             if xml_path:
                 self._log("Ready for DaVinci Resolve import (Ctrl + Shift + I).")
@@ -517,6 +1061,9 @@ class HMSWebBridge:
                     dry_run=state["dry_run"],
                     output_dir=state["output_dir"],
                     full_song=state["full_song"],
+                    hook_start_s=self._core._validate_optional_hook_start(
+                        state.get("hook_start")
+                    ),
                 )
             elif step_idx == 1:
                 if state["image_only"]:
@@ -699,19 +1246,39 @@ def launch_web_gui(
         output_dir=output_dir,
         log_capture=capture,
     )
-    print("[INFO] HMS v3.17 Hook Video Console ready (24.0 fps | FCP 7 XML v5 | 24-bit PCM).")
+    print("[INFO] HMS v3.18 Hook Video Console ready (24.0 fps | FCP 7 XML v5 | 24-bit PCM).")
 
     window = webview.create_window(
         title=WINDOW_TITLE,
         url=html_path.as_uri(),
         js_api=bridge,
-        width=1160,
-        height=740,
-        min_size=(840, 580),
+        width=bridge._initial_window_width,
+        height=bridge._initial_window_height,
+        min_size=(
+            StudioPreferencesStore.MIN_WINDOW_WIDTH,
+            StudioPreferencesStore.MIN_WINDOW_HEIGHT,
+        ),
         background_color=WINDOW_BG_HEX,
         text_select=True,
     )
     bridge.attach_window(window)
+
+    def _persist_window_geometry() -> None:
+        try:
+            width = getattr(window, "width", None)
+            height = getattr(window, "height", None)
+            if width and height:
+                bridge.save_preferences({"window_width": width, "window_height": height})
+        except Exception as exc:
+            logger.debug("Skipped window geometry persistence: %s", exc)
+
+    events = getattr(window, "events", None)
+    closing_event = getattr(events, "closing", None)
+    if closing_event is not None:
+        try:
+            closing_event += _persist_window_geometry
+        except Exception:
+            pass
 
     start_params = inspect.signature(webview.start).parameters
     start_kwargs: dict[str, Any] = {}
@@ -724,6 +1291,7 @@ def launch_web_gui(
     try:
         webview.start(**start_kwargs)
     finally:
+        bridge.close()
         if os.environ.get("HMS_DISABLE_GUI_REDIRECT") != "1":
             sys.stdout = original_stdout
             sys.stderr = original_stderr
@@ -774,7 +1342,7 @@ def run_selftest() -> bool:
             assert blocked_step0["ok"] is False
             bridge._bpm_pending = False
 
-            # Dry-run pipeline executes cleanly through bridge worker.
+            # Dry-run pipeline executes cleanly through bridge worker, forwarding manual hook_start_s.
             with patch("hms_master_gui.execute_pipeline", return_value=None) as mocked_exec:
                 bridge._running = True
                 bridge._execute_pipeline_worker(
@@ -786,6 +1354,7 @@ def run_selftest() -> bool:
                             "slug": "demo",
                             "bpm": "128.0",
                             "duration": "40.0",
+                            "hook_start": "12.5",
                             "include_patterns": "shot1.mp4",
                             "dry_run": True,
                         }
@@ -793,7 +1362,61 @@ def run_selftest() -> bool:
                 )
             mocked_exec.assert_called_once()
             assert mocked_exec.call_args.kwargs["dry_run"] is True
+            assert mocked_exec.call_args.kwargs["hook_start_s"] == 12.5
             assert bridge.poll_state(0)["running"] is False
+
+            # Verify studio preferences persistence and reset through bridge.
+            renders_sub = root / "renders"
+            renders_sub.mkdir()
+            saved_res = bridge.save_preferences(
+                {
+                    "renders_dir": str(renders_sub),
+                    "duration": "36.5",
+                    "exclude_patterns": "*_old*",
+                }
+            )
+            assert saved_res["ok"] is True
+            bridge2 = HMSWebBridge(root_dir=root)
+            init2 = bridge2.get_initial_state()
+            assert init2["renders_dir"] == str(renders_sub.resolve())
+            assert init2["duration"] == "36.5"
+            assert init2["exclude_patterns"] == "*_old*"
+            bridge2.close()
+
+            # Verify Visual Clip Queue inspection + probe caching.
+            clip1 = renders_sub / "intro_a.mp4"
+            clip1.write_bytes(b"video-data")
+            with patch(
+                f"{__name__}.probe_media",
+                return_value={
+                    "has_video": True,
+                    "has_audio": True,
+                    "duration": 12.5,
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": "30000/1001",
+                },
+            ) as mocked_probe:
+                q1 = bridge.inspect_render_clips(str(renders_sub), "intro_a.mp4", "")
+                q2 = bridge.inspect_render_clips(str(renders_sub), "intro_a.mp4", "")
+            assert q1["ok"] is True and q1["clip_count"] == 1
+            assert q1["clips"][0]["target_name"] == "shot1.mp4"
+            assert q1["clips"][0]["fps"] == "29.97"
+            assert q1["total_duration"] == 12.5
+            assert mocked_probe.call_count == 1 and q2["clip_count"] == 1
+
+            # Verify loopback byte-range audio preview server.
+            from urllib.request import Request, urlopen
+
+            sample_audio = root / "preview.wav"
+            sample_audio.write_bytes(b"RIFF0123456789ABCDEF")
+            preview_url = bridge._audio_preview_server.set_audio_path(sample_audio)
+            assert preview_url.startswith("http://127.0.0.1:")
+            req = Request(preview_url, headers={"Range": "bytes=4-13"})
+            with urlopen(req, timeout=5) as resp:
+                assert resp.status == 206
+                assert resp.read() == b"0123456789"
+            bridge.close()
 
         print("[SELFTEST] hms_web_gui: PASS")
         return True

@@ -201,6 +201,131 @@ class ManifestStore:
         self._save_manifest(manifest)
 
 
+def default_preferences_path() -> Path:
+    """Return the per-user studio preferences file path under LOCALAPPDATA."""
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    return Path(base) / "Hook Management System" / "settings.json"
+
+
+class StudioPreferencesStore:
+    """Atomically persist and restore non-sensitive HMS studio preferences."""
+
+    SCHEMA_VERSION = 1
+    MIN_WINDOW_WIDTH = 840
+    MIN_WINDOW_HEIGHT = 580
+    MAX_WINDOW_WIDTH = 3840
+    MAX_WINDOW_HEIGHT = 2160
+    DEFAULT_WINDOW_WIDTH = 1160
+    DEFAULT_WINDOW_HEIGHT = 760
+
+    def __init__(self, settings_path: str | Path | None = None) -> None:
+        self.settings_path = (
+            Path(settings_path).expanduser().resolve()
+            if settings_path is not None
+            else default_preferences_path()
+        )
+
+    @classmethod
+    def defaults(cls) -> dict:
+        """Return a fresh copy of factory-default studio preferences."""
+        return {
+            "schema_version": cls.SCHEMA_VERSION,
+            "renders_dir": "",
+            "output_dir": "",
+            "duration": "40.0",
+            "exclude_patterns": "",
+            "window_width": cls.DEFAULT_WINDOW_WIDTH,
+            "window_height": cls.DEFAULT_WINDOW_HEIGHT,
+        }
+
+    @classmethod
+    def _sanitize(cls, raw: dict | None, verify_existing_renders: bool = True) -> dict:
+        data = cls.defaults()
+        if not isinstance(raw, dict):
+            return data
+
+        renders_raw = str(raw.get("renders_dir") or "").strip()
+        if renders_raw:
+            try:
+                renders_path = Path(renders_raw).expanduser()
+                if not verify_existing_renders or renders_path.is_dir():
+                    data["renders_dir"] = str(renders_path.resolve())
+            except OSError:
+                data["renders_dir"] = ""
+
+        output_raw = str(raw.get("output_dir") or "").strip()
+        if output_raw:
+            try:
+                data["output_dir"] = str(Path(output_raw).expanduser().resolve())
+            except OSError:
+                data["output_dir"] = ""
+
+        duration_raw = raw.get("duration")
+        if duration_raw is not None and str(duration_raw).strip():
+            try:
+                parsed_dur = float(str(duration_raw).strip())
+                if 0.0 < parsed_dur <= 600.0:
+                    data["duration"] = (
+                        f"{parsed_dur:.1f}"
+                        if parsed_dur == int(parsed_dur)
+                        else f"{parsed_dur:.3f}".rstrip("0").rstrip(".")
+                    )
+            except (TypeError, ValueError):
+                pass
+
+        data["exclude_patterns"] = str(raw.get("exclude_patterns") or "").strip()
+
+        for key, lo, hi, fallback in (
+            ("window_width", cls.MIN_WINDOW_WIDTH, cls.MAX_WINDOW_WIDTH, cls.DEFAULT_WINDOW_WIDTH),
+            ("window_height", cls.MIN_WINDOW_HEIGHT, cls.MAX_WINDOW_HEIGHT, cls.DEFAULT_WINDOW_HEIGHT),
+        ):
+            try:
+                val = int(round(float(raw.get(key, fallback))))
+                data[key] = max(lo, min(hi, val))
+            except (TypeError, ValueError):
+                data[key] = fallback
+
+        return data
+
+    def load(self) -> dict:
+        """Load studio preferences from disk, falling back cleanly if missing or corrupt."""
+        if not self.settings_path.is_file():
+            return self.defaults()
+        try:
+            raw = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Ignoring unreadable HMS preferences at %s: %s", self.settings_path, exc)
+            return self.defaults()
+        return self._sanitize(raw, verify_existing_renders=True)
+
+    def save(self, updates: dict) -> dict:
+        """Merge allowed preference keys and write them atomically to settings.json."""
+        current = self.load()
+        if isinstance(updates, dict):
+            allowed = {
+                "renders_dir",
+                "output_dir",
+                "duration",
+                "exclude_patterns",
+                "window_width",
+                "window_height",
+            }
+            for key in allowed:
+                if key in updates and updates[key] is not None:
+                    current[key] = updates[key]
+        sanitized = self._sanitize(current, verify_existing_renders=False)
+        ManifestStore.write_json_atomic(self.settings_path, sanitized)
+        return sanitized
+
+    def reset(self) -> dict:
+        """Remove persisted studio preferences and return factory defaults."""
+        try:
+            self.settings_path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Unable to delete HMS preferences at %s: %s", self.settings_path, exc)
+        return self.defaults()
+
+
 def run_selftest() -> bool:
     """Run isolated self-tests for atomic writes and ManifestStore operations."""
     try:
@@ -238,6 +363,35 @@ def run_selftest() -> bool:
 
             store.discard_run(run_id)
             assert store.list_runs() == []
+
+            prefs_path = root / "prefs" / "settings.json"
+            renders_dir = root / "renders"
+            renders_dir.mkdir()
+            prefs = StudioPreferencesStore(settings_path=prefs_path)
+            saved = prefs.save(
+                {
+                    "renders_dir": str(renders_dir),
+                    "output_dir": str(root / "custom_out"),
+                    "duration": "32.5",
+                    "exclude_patterns": "*_draft*",
+                    "window_width": 1280,
+                    "window_height": 820,
+                }
+            )
+            assert prefs_path.is_file() and prefs_path.stat().st_size > 0
+            loaded = prefs.load()
+            assert loaded["renders_dir"] == str(renders_dir.resolve())
+            assert loaded["duration"] == "32.5"
+            assert loaded["exclude_patterns"] == "*_draft*"
+            assert loaded["window_width"] == 1280 and saved["window_height"] == 820
+
+            # Corrupt settings file must fall back safely without raising.
+            write_text_atomic(prefs_path, "{not-valid-json")
+            fallback = prefs.load()
+            assert fallback["duration"] == "40.0"
+
+            prefs.reset()
+            assert not prefs_path.exists()
         print("[SELFTEST] hms_manifest: PASS")
         return True
     except Exception as exc:

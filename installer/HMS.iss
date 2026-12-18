@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "3.17"
+  #define AppVersion "3.18"
 #endif
 
 #define AppName "Hook Management System"

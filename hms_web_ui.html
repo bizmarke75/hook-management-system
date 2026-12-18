@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>337 WEST // HMS v3.17 — Resolve Hook Timeline Console</title>
+  <title>337 WEST // HMS v3.18 — Resolve Hook Timeline Console</title>
   <style>
     :root {
       color-scheme: dark;
@@ -449,13 +449,19 @@
     /* Meta Grid */
     .meta-grid {
       display: grid;
-      grid-template-columns: 1.4fr 1fr 1fr;
+      grid-template-columns: 1.25fr 0.9fr 0.9fr 1fr;
       gap: 10px;
       padding-top: 6px;
       border-top: 1px solid rgba(35, 43, 62, 0.7);
     }
 
-    @media (max-width: 640px) {
+    @media (max-width: 720px) {
+      .meta-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 520px) {
       .meta-grid {
         grid-template-columns: 1fr;
       }
@@ -479,6 +485,92 @@
       font-family: var(--font-mono);
       font-size: 10px;
       color: var(--cyber);
+    }
+
+    .mode-badge {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 999px;
+      letter-spacing: 0.05em;
+      border: 1px solid rgba(0, 255, 136, 0.35);
+      background: rgba(0, 255, 136, 0.1);
+      color: var(--vox);
+    }
+
+    .mode-badge.manual {
+      border-color: rgba(243, 156, 18, 0.5);
+      background: rgba(243, 156, 18, 0.14);
+      color: var(--gate);
+    }
+
+    /* Waveform & Hook Audition */
+    .waveform-panel {
+      padding: 11px 14px;
+    }
+
+    .waveform-panel .panel-header {
+      margin-bottom: 9px;
+      padding-bottom: 7px;
+      flex-wrap: wrap;
+    }
+
+    .waveform-canvas-wrap {
+      position: relative;
+      width: 100%;
+      height: 74px;
+      border-radius: 8px;
+      background: #070a0f;
+      border: 1px solid #1c2436;
+      overflow: hidden;
+      cursor: crosshair;
+      touch-action: none;
+    }
+
+    .waveform-canvas-wrap.empty {
+      cursor: default;
+    }
+
+    .waveform-canvas-wrap canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .waveform-placeholder {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 14px;
+      text-align: center;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--dim);
+      pointer-events: none;
+    }
+
+    .waveform-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 8px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+
+    .waveform-readout strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .waveform-readout.warn strong {
+      color: var(--gate);
     }
 
     /* Step Rack & Safety Bar */
@@ -552,18 +644,190 @@
       margin: 0;
     }
 
+    /* Right Column: Visual Clip Queue + Console Panel */
+    .right-col {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .clip-queue-panel {
+      display: flex;
+      flex-direction: column;
+      max-height: 270px;
+      padding: 12px 14px;
+    }
+
+    .clip-queue-panel .panel-header {
+      margin-bottom: 8px;
+      padding-bottom: 7px;
+      flex-wrap: wrap;
+    }
+
+    .clip-queue-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      overflow-y: auto;
+      min-height: 54px;
+      max-height: 196px;
+      padding-right: 2px;
+    }
+
+    .clip-queue-empty {
+      padding: 14px 10px;
+      border-radius: 8px;
+      border: 1px dashed var(--border-strong);
+      background: rgba(7, 10, 15, 0.55);
+      color: var(--dim);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      text-align: center;
+    }
+
+    .clip-queue-empty.error {
+      border-color: rgba(255, 85, 85, 0.45);
+      color: #ff9999;
+    }
+
+    .clip-card {
+      display: grid;
+      grid-template-columns: auto auto minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      transition: border-color 0.14s ease, background 0.14s ease, opacity 0.14s ease;
+      cursor: grab;
+    }
+
+    .clip-card:hover {
+      border-color: var(--border-strong);
+      background: #171e2d;
+    }
+
+    .clip-card.dragging {
+      opacity: 0.45;
+      border-color: var(--mus);
+    }
+
+    .clip-card.drag-over {
+      border-color: var(--vox);
+      box-shadow: 0 0 0 1px rgba(0, 255, 136, 0.35);
+    }
+
+    .clip-card.has-error {
+      border-color: rgba(255, 85, 85, 0.5);
+      background: rgba(255, 85, 85, 0.08);
+    }
+
+    .clip-grip {
+      color: var(--dim);
+      font-size: 12px;
+      letter-spacing: -1px;
+      user-select: none;
+    }
+
+    .clip-shot-tag {
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: rgba(97, 175, 239, 0.14);
+      border: 1px solid rgba(97, 175, 239, 0.35);
+      color: var(--mus);
+      font-size: 10px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .clip-info {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .clip-name {
+      color: var(--text);
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .clip-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    .clip-meta .meta-err {
+      color: #ff8a8a;
+    }
+
+    .clip-meta .meta-muted {
+      color: var(--gate);
+    }
+
+    .clip-actions {
+      display: inline-flex;
+      gap: 3px;
+    }
+
+    .clip-mini-btn {
+      width: 22px;
+      height: 22px;
+      padding: 0;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--input);
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .clip-mini-btn:hover:not(:disabled) {
+      border-color: var(--mus);
+      color: #ffffff;
+    }
+
+    .clip-mini-btn.remove:hover:not(:disabled) {
+      border-color: var(--rhy);
+      color: #ff8a8a;
+    }
+
+    .clip-mini-btn:disabled {
+      opacity: 0.3;
+      cursor: not-allowed;
+    }
+
+    .coverage-chip.ok strong { color: var(--vox); }
+    .coverage-chip.warn strong { color: var(--gate); }
+    .coverage-chip.err strong { color: #ff8a8a; }
+
     /* Console Panel */
     .console-panel {
       display: flex;
       flex-direction: column;
-      min-height: 420px;
-      height: 100%;
+      flex: 1;
+      min-height: 240px;
     }
 
     .console-body {
       flex: 1;
-      min-height: 300px;
-      max-height: calc(100vh - 170px);
+      min-height: 190px;
+      max-height: calc(100vh - 430px);
       overflow-y: auto;
       padding: 12px;
       border-radius: 8px;
@@ -708,7 +972,7 @@
         <div class="brand-badge" id="brandBadge">337</div>
         <div>
           <div class="brand-title">337 WEST // HOOK MANAGEMENT SYSTEM</div>
-          <div class="brand-sub">HMS v3.17 :: DAVINCI RESOLVE HOOK VIDEO CONSOLE</div>
+          <div class="brand-sub">HMS v3.18 :: DAVINCI RESOLVE HOOK VIDEO CONSOLE</div>
         </div>
       </div>
       <div class="telemetry-bar">
@@ -729,7 +993,10 @@
         <section class="panel">
           <div class="panel-header">
             <span class="panel-title"><span class="dot"></span> Hook Project Configuration</span>
-            <span class="chip" id="clipCountChip">CLIPS <strong>REQUIRED</strong></span>
+            <div class="btn-group">
+              <span class="chip" id="clipCountChip">CLIPS <strong>REQUIRED</strong></span>
+              <button id="resetPrefsBtn" class="btn btn-sm" type="button" title="Reset remembered folders, exclude filter, and hook length to defaults">Reset Defaults</button>
+            </div>
           </div>
 
           <div class="field-stack">
@@ -784,8 +1051,39 @@
                 <label class="field-label" for="durationSeconds">Hook Length (s)</label>
                 <input id="durationSeconds" class="input-control" type="text" value="40.0" />
               </div>
+
+              <div class="mini-field">
+                <div class="mini-field-head">
+                  <label class="field-label" for="hookStartSeconds">Hook Start (s)</label>
+                  <span id="hookModeBadge" class="mode-badge">AUTO</span>
+                </div>
+                <input id="hookStartSeconds" class="input-control" type="text" placeholder="Auto RMS" />
+              </div>
             </div>
           </div>
+        </section>
+
+        <section class="panel waveform-panel" id="waveformPanel">
+          <div class="panel-header">
+            <span class="panel-title"><span class="dot"></span> Waveform &amp; Hook Audition</span>
+            <div class="btn-group">
+              <button id="playHookBtn" class="btn btn-sm btn-emerald" type="button" disabled>Play Hook</button>
+              <button id="playToggleBtn" class="btn btn-sm" type="button" disabled>Play Track</button>
+              <button id="stopAudioBtn" class="btn btn-sm btn-danger" type="button" disabled title="Stop playback and reset playhead to 0:00.0">Stop</button>
+              <button id="autoRmsBtn" class="btn btn-sm" type="button" disabled title="Snap hook window back to automatic RMS peak">Auto RMS</button>
+            </div>
+          </div>
+          <div id="waveformWrap" class="waveform-canvas-wrap empty">
+            <canvas id="waveformCanvas"></canvas>
+            <div id="waveformPlaceholder" class="waveform-placeholder">
+              Select Master Audio to inspect waveform, audition playback, or drag to override hook start
+            </div>
+          </div>
+          <div class="waveform-footer">
+            <span id="hookRangeReadout" class="waveform-readout">WINDOW <strong>--</strong></span>
+            <span id="playheadReadout" class="waveform-readout">PLAYHEAD <strong>0:00.0</strong></span>
+          </div>
+          <audio id="audioPreview" preload="metadata"></audio>
         </section>
 
         <section class="panel">
@@ -837,17 +1135,32 @@
         </section>
       </div>
 
-      <!-- Right Column: Live Diagnostic Stream -->
-      <section class="panel console-panel">
-        <div class="panel-header">
-          <span class="panel-title"><span class="dot"></span> Diagnostic Stream</span>
-          <div class="btn-group">
-            <button id="copyLogBtn" class="btn btn-sm" type="button">Copy</button>
-            <button id="clearLogBtn" class="btn btn-sm" type="button">Clear</button>
+      <!-- Right Column: Visual Clip Queue + Live Diagnostic Stream -->
+      <div class="right-col">
+        <section class="panel clip-queue-panel" id="clipQueuePanel">
+          <div class="panel-header">
+            <span class="panel-title"><span class="dot"></span> Visual Clip Queue</span>
+            <div class="btn-group">
+              <span class="chip coverage-chip" id="clipCoverageChip">FOOTAGE <strong>--</strong></span>
+              <button id="refreshQueueBtn" class="btn btn-sm" type="button" title="Re-probe selected clips with ffprobe">Refresh</button>
+            </div>
           </div>
-        </div>
-        <div id="consoleOutput" class="console-body"></div>
-      </section>
+          <div id="clipQueueList" class="clip-queue-list">
+            <div class="clip-queue-empty">Select clips via Browse Folder or Choose Files to inspect duration, FPS, and drag-reorder shots.</div>
+          </div>
+        </section>
+
+        <section class="panel console-panel">
+          <div class="panel-header">
+            <span class="panel-title"><span class="dot"></span> Diagnostic Stream</span>
+            <div class="btn-group">
+              <button id="copyLogBtn" class="btn btn-sm" type="button">Copy</button>
+              <button id="clearLogBtn" class="btn btn-sm" type="button">Clear</button>
+            </div>
+          </div>
+          <div id="consoleOutput" class="console-body"></div>
+        </section>
+      </div>
     </main>
   </div>
 
@@ -871,6 +1184,10 @@
         statusPill: document.getElementById("statusPill"),
         statusText: document.getElementById("statusText"),
         clipCountChip: document.getElementById("clipCountChip"),
+        resetPrefsBtn: document.getElementById("resetPrefsBtn"),
+        clipCoverageChip: document.getElementById("clipCoverageChip"),
+        clipQueueList: document.getElementById("clipQueueList"),
+        refreshQueueBtn: document.getElementById("refreshQueueBtn"),
         audioPath: document.getElementById("audioPath"),
         rendersDir: document.getElementById("rendersDir"),
         outputDir: document.getElementById("outputDir"),
@@ -880,6 +1197,18 @@
         targetBpm: document.getElementById("targetBpm"),
         bpmHint: document.getElementById("bpmHint"),
         durationSeconds: document.getElementById("durationSeconds"),
+        hookStartSeconds: document.getElementById("hookStartSeconds"),
+        hookModeBadge: document.getElementById("hookModeBadge"),
+        waveformWrap: document.getElementById("waveformWrap"),
+        waveformCanvas: document.getElementById("waveformCanvas"),
+        waveformPlaceholder: document.getElementById("waveformPlaceholder"),
+        hookRangeReadout: document.getElementById("hookRangeReadout"),
+        playheadReadout: document.getElementById("playheadReadout"),
+        playHookBtn: document.getElementById("playHookBtn"),
+        playToggleBtn: document.getElementById("playToggleBtn"),
+        stopAudioBtn: document.getElementById("stopAudioBtn"),
+        autoRmsBtn: document.getElementById("autoRmsBtn"),
+        audioPreview: document.getElementById("audioPreview"),
         dryRunWrap: document.getElementById("dryRunWrap"),
         dryRunToggle: document.getElementById("dryRunToggle"),
         runAllBtn: document.getElementById("runAllBtn"),
@@ -904,13 +1233,356 @@
       const state = {
         logCursor: 0,
         lastBpmGeneration: 0,
+        lastWaveformGeneration: 0,
         running: false,
         bpmPending: false,
         pollTimer: null,
+        waveform: null,
+        manualHookStart: null,
+        playingHookOnly: false,
+        lastPlaybackMode: null,
+        dragging: false,
+        dragOffsetSec: 0,
+        rafId: null,
+        durationDebounce: null,
+        prefsDebounce: null,
+        queueDebounce: null,
+        clipInspectSeq: 0,
+        clipQueue: [],
+        clipQueueTotalDuration: 0,
+        clipQueueErrorCount: 0,
+        clipQueueError: null,
+        dragClipIndex: null,
       };
 
       function api() {
         return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
+      }
+
+      function formatTimeSec(seconds) {
+        if (!Number.isFinite(seconds) || seconds < 0) return "0:00.0";
+        const mins = Math.floor(seconds / 60);
+        const rem = seconds - mins * 60;
+        const whole = Math.floor(rem);
+        const tenths = Math.floor((rem - whole) * 10);
+        return mins + ":" + String(whole).padStart(2, "0") + "." + tenths;
+      }
+
+      function parseHookDuration() {
+        const val = Number.parseFloat(el.durationSeconds.value.trim());
+        return Number.isFinite(val) && val > 0 ? val : 40.0;
+      }
+
+      function getActiveHookWindow() {
+        const wf = state.waveform;
+        if (!wf || !Number.isFinite(wf.duration) || wf.duration <= 0) {
+          return null;
+        }
+        const reqDur = parseHookDuration();
+        const exceedsAudio = reqDur > wf.duration;
+        const winDur = Math.min(reqDur, wf.duration);
+        const maxStart = Math.max(0, Number.isFinite(wf.max_hook_start_s) ? wf.max_hook_start_s : wf.duration - winDur);
+        const isManual = state.manualHookStart !== null;
+        let start = isManual ? state.manualHookStart : (wf.auto_hook_start_s || 0);
+        start = Math.max(0, Math.min(maxStart, start));
+        const end = Math.min(wf.duration, start + winDur);
+        return {
+          start,
+          end,
+          duration: winDur,
+          maxStart,
+          totalDuration: wf.duration,
+          isManual,
+          exceedsAudio,
+        };
+      }
+
+      function updateHookModeUi() {
+        const isManual = state.manualHookStart !== null;
+        el.hookModeBadge.textContent = isManual ? "MANUAL" : "AUTO";
+        el.hookModeBadge.classList.toggle("manual", isManual);
+
+        const wf = state.waveform;
+        if (wf && !isManual) {
+          el.hookStartSeconds.placeholder = "Auto (" + (wf.auto_hook_start_s || 0).toFixed(2) + "s)";
+        } else if (!wf) {
+          el.hookStartSeconds.placeholder = "Auto RMS";
+        }
+
+        const hasAudio = Boolean(wf && wf.audio_url);
+        const isPlaying = !el.audioPreview.paused && !el.audioPreview.ended;
+        const curTime = el.audioPreview.currentTime || 0;
+        el.playHookBtn.disabled = !hasAudio;
+        el.playToggleBtn.disabled = !hasAudio;
+        el.stopAudioBtn.disabled = !hasAudio || (!isPlaying && curTime <= 0.001);
+        el.autoRmsBtn.disabled = !wf || !isManual;
+
+        el.playHookBtn.textContent = isPlaying && state.playingHookOnly ? "Pause Hook" : "Play Hook";
+        if (isPlaying && !state.playingHookOnly) {
+          el.playToggleBtn.textContent = "Pause";
+        } else if (state.lastPlaybackMode === "track" && curTime > 0.05) {
+          el.playToggleBtn.textContent = "Resume Track";
+        } else {
+          el.playToggleBtn.textContent = "Play Track";
+        }
+
+        const active = getActiveHookWindow();
+        if (!active) {
+          el.hookRangeReadout.classList.remove("warn");
+          el.hookRangeReadout.innerHTML = "WINDOW <strong>--</strong>";
+          return;
+        }
+        if (active.exceedsAudio) {
+          el.hookRangeReadout.classList.add("warn");
+          el.hookRangeReadout.innerHTML =
+            "WINDOW <strong>Hook &gt; Track (" + formatTimeSec(active.totalDuration) + ")</strong>";
+        } else {
+          el.hookRangeReadout.classList.remove("warn");
+          el.hookRangeReadout.innerHTML =
+            "WINDOW <strong>" +
+            formatTimeSec(active.start) +
+            " &rarr; " +
+            formatTimeSec(active.end) +
+            "</strong> / " +
+            formatTimeSec(active.totalDuration);
+        }
+      }
+
+      function drawWaveform() {
+        const canvas = el.waveformCanvas;
+        const wrap = el.waveformWrap;
+        if (!canvas || !wrap) return;
+        const rect = wrap.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+
+        const dpr = window.devicePixelRatio || 1;
+        const targetW = Math.round(rect.width * dpr);
+        const targetH = Math.round(rect.height * dpr);
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const w = rect.width;
+        const h = rect.height;
+        ctx.clearRect(0, 0, w, h);
+
+        // Subtle studio grid & center zero line
+        ctx.strokeStyle = "rgba(35, 43, 62, 0.7)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, h / 2);
+        ctx.lineTo(w, h / 2);
+        ctx.stroke();
+
+        const wf = state.waveform;
+        const active = getActiveHookWindow();
+        if (!wf || !Array.isArray(wf.peaks) || !wf.peaks.length || !active) {
+          return;
+        }
+
+        const total = active.totalDuration;
+        const winX = (active.start / total) * w;
+        const winEndX = (active.end / total) * w;
+        const winW = Math.max(2, winEndX - winX);
+
+        // Hook window shaded backdrop
+        ctx.fillStyle = active.isManual
+          ? "rgba(243, 156, 18, 0.15)"
+          : "rgba(0, 255, 136, 0.12)";
+        ctx.fillRect(winX, 0, winW, h);
+
+        // Mirrored peak bars
+        const peaks = wf.peaks;
+        const count = peaks.length;
+        const step = w / count;
+        const barW = Math.max(1, step * 0.72);
+        const maxHalfH = h * 0.43;
+
+        for (let i = 0; i < count; i++) {
+          const x = i * step;
+          const cx = x + barW / 2;
+          const inside = cx >= winX && cx <= winEndX;
+          const amp = Math.max(0.04, peaks[i]) * maxHalfH;
+          ctx.fillStyle = inside
+            ? (active.isManual ? "#f6c453" : "#61afef")
+            : "#35455e";
+          ctx.fillRect(x, h / 2 - amp, barW, amp * 2);
+        }
+
+        // RMS energy contour overlay
+        if (Array.isArray(wf.rms) && wf.rms.length === count) {
+          ctx.beginPath();
+          for (let i = 0; i < count; i++) {
+            const x = (i + 0.5) * step;
+            const y = h - 4 - wf.rms[i] * (h - 12);
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.strokeStyle = "rgba(0, 255, 136, 0.55)";
+          ctx.lineWidth = 1.25;
+          ctx.stroke();
+        }
+
+        // Hook window edge handles
+        const edgeColor = active.isManual ? "#f39c12" : "#00ff88";
+        ctx.strokeStyle = edgeColor;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(winX + 1, 0);
+        ctx.lineTo(winX + 1, h);
+        ctx.moveTo(winEndX - 1, 0);
+        ctx.lineTo(winEndX - 1, h);
+        ctx.stroke();
+
+        // Compact mode tag inside top-left of hook window
+        const label = active.isManual ? "MANUAL" : "AUTO RMS";
+        ctx.font = "700 9px Consolas, monospace";
+        const labelW = ctx.measureText(label).width + 8;
+        const labelX = Math.min(Math.max(4, winX + 4), Math.max(4, w - labelW - 4));
+        ctx.fillStyle = "rgba(9, 11, 16, 0.82)";
+        ctx.fillRect(labelX, 4, labelW, 14);
+        ctx.fillStyle = edgeColor;
+        ctx.fillText(label, labelX + 4, 14);
+
+        // Live playhead cursor
+        const currentTime = el.audioPreview.currentTime || 0;
+        if (currentTime > 0 || !el.audioPreview.paused) {
+          const px = Math.max(0, Math.min(w, (currentTime / total) * w));
+          ctx.strokeStyle = "#f8fafc";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(px, 0);
+          ctx.lineTo(px, h);
+          ctx.stroke();
+        }
+      }
+
+      function pauseAudioPlayback() {
+        el.audioPreview.pause();
+        state.playingHookOnly = false;
+        if (state.rafId) {
+          window.cancelAnimationFrame(state.rafId);
+          state.rafId = null;
+        }
+        updateHookModeUi();
+        drawWaveform();
+      }
+
+      function stopAudioPlayback(resetPlayhead = true) {
+        el.audioPreview.pause();
+        state.playingHookOnly = false;
+        state.lastPlaybackMode = null;
+        if (state.rafId) {
+          window.cancelAnimationFrame(state.rafId);
+          state.rafId = null;
+        }
+        if (resetPlayhead) {
+          try {
+            if (el.audioPreview.readyState >= 1 || el.audioPreview.currentTime > 0) {
+              el.audioPreview.currentTime = 0;
+            }
+          } catch (err) {
+            // Ignore seek reset error before metadata loads
+          }
+          el.playheadReadout.innerHTML = "PLAYHEAD <strong>0:00.0</strong>";
+        }
+        updateHookModeUi();
+        drawWaveform();
+      }
+
+      function tickPlayback() {
+        const audio = el.audioPreview;
+        const cur = audio.currentTime || 0;
+        el.playheadReadout.innerHTML = "PLAYHEAD <strong>" + formatTimeSec(cur) + "</strong>";
+        if (state.playingHookOnly) {
+          const active = getActiveHookWindow();
+          if (active && cur >= active.end) {
+            stopAudioPlayback(true);
+            return;
+          }
+        }
+        drawWaveform();
+        if (!audio.paused && !audio.ended) {
+          state.rafId = window.requestAnimationFrame(tickPlayback);
+        } else {
+          state.rafId = null;
+          state.playingHookOnly = false;
+          if (audio.ended) {
+            state.lastPlaybackMode = null;
+          }
+          updateHookModeUi();
+        }
+      }
+
+      function startPlaybackAt(seconds, hookOnly) {
+        const wf = state.waveform;
+        if (!wf || !wf.audio_url) return;
+        const audio = el.audioPreview;
+        state.playingHookOnly = Boolean(hookOnly);
+        state.lastPlaybackMode = hookOnly ? "hook" : "track";
+        const seekTarget = Math.max(0, Math.min(wf.duration, seconds));
+        const beginPlay = () => {
+          try {
+            audio.currentTime = seekTarget;
+          } catch (err) {
+            // Seek deferred until metadata loads
+          }
+          const promise = audio.play();
+          if (promise && typeof promise.catch === "function") {
+            promise.catch((err) => {
+              appendLogLine("[WARN] Audio preview playback unavailable: " + (err && err.message ? err.message : err));
+              stopAudioPlayback(true);
+            });
+          }
+          updateHookModeUi();
+          if (state.rafId) window.cancelAnimationFrame(state.rafId);
+          state.rafId = window.requestAnimationFrame(tickPlayback);
+        };
+        if (audio.readyState >= 1) {
+          beginPlay();
+        } else {
+          audio.addEventListener("loadedmetadata", beginPlay, { once: true });
+          audio.load();
+        }
+      }
+
+      function setManualHookStart(seconds) {
+        const active = getActiveHookWindow();
+        if (!active) return;
+        const clamped = Math.max(0, Math.min(active.maxStart, Math.round(seconds * 1000) / 1000));
+        state.manualHookStart = clamped;
+        el.hookStartSeconds.value = clamped.toFixed(2);
+        updateHookModeUi();
+        drawWaveform();
+      }
+
+      function resetToAutoRms() {
+        state.manualHookStart = null;
+        el.hookStartSeconds.value = "";
+        updateHookModeUi();
+        drawWaveform();
+      }
+
+      function applyWaveformPayload(wf) {
+        stopAudioPlayback();
+        state.waveform = wf || null;
+        if (wf && Array.isArray(wf.peaks) && wf.peaks.length) {
+          el.waveformWrap.classList.remove("empty");
+          el.waveformPlaceholder.style.display = "none";
+          if (wf.audio_url && el.audioPreview.src !== wf.audio_url) {
+            el.audioPreview.src = wf.audio_url;
+          }
+          el.playheadReadout.innerHTML = "PLAYHEAD <strong>0:00.0</strong>";
+        } else {
+          el.waveformWrap.classList.add("empty");
+          el.waveformPlaceholder.style.display = "flex";
+          el.audioPreview.removeAttribute("src");
+        }
+        updateHookModeUi();
+        drawWaveform();
       }
 
       function appendLogLine(text) {
@@ -942,6 +1614,291 @@
         el.clipCountChip.innerHTML = patterns.length
           ? "PATTERNS <strong>" + patterns.length + "</strong>"
           : "CLIPS <strong>REQUIRED</strong>";
+      }
+
+      function scheduleSavePreferences() {
+        if (state.prefsDebounce) window.clearTimeout(state.prefsDebounce);
+        state.prefsDebounce = window.setTimeout(async () => {
+          const bridge = api();
+          if (!bridge || typeof bridge.save_preferences !== "function") return;
+          try {
+            await bridge.save_preferences({
+              renders_dir: el.rendersDir.value.trim(),
+              output_dir: el.outputDir.value.trim(),
+              duration: el.durationSeconds.value.trim(),
+              exclude_patterns: el.excludePatterns.value.trim(),
+            });
+          } catch (err) {
+            // Ignore transient bridge errors
+          }
+        }, 250);
+      }
+
+      function updateClipCoverageBadge() {
+        const chip = el.clipCoverageChip;
+        if (!chip) return;
+        chip.className = "chip coverage-chip";
+        const clips = state.clipQueue || [];
+        if (!clips.length) {
+          chip.innerHTML = "FOOTAGE <strong>--</strong>";
+          return;
+        }
+        const hookDur = parseHookDuration();
+        const total = state.clipQueueTotalDuration || 0;
+        if (state.clipQueueErrorCount > 0) {
+          chip.classList.add("err");
+          chip.innerHTML =
+            "CLIPS <strong>" + clips.length + " (" + state.clipQueueErrorCount + " ERR)</strong>";
+        } else if (total >= hookDur) {
+          chip.classList.add("ok");
+          chip.innerHTML =
+            clips.length + " CLIPS <strong>" + total.toFixed(1) + "s / " + hookDur.toFixed(1) + "s</strong>";
+        } else {
+          chip.classList.add("warn");
+          chip.innerHTML =
+            clips.length + " CLIPS <strong>" + total.toFixed(1) + "s / " + hookDur.toFixed(1) + "s</strong>";
+        }
+      }
+
+      function commitClipQueueOrder(nextClips) {
+        state.clipQueue = nextClips.map((clip, idx) => {
+          const dotIdx = clip.name.lastIndexOf(".");
+          const ext = dotIdx >= 0 ? clip.name.slice(dotIdx).toLowerCase() : "";
+          return Object.assign({}, clip, {
+            index: idx + 1,
+            target_name: "shot" + (idx + 1) + ext,
+          });
+        });
+        state.clipQueueTotalDuration = Math.round(
+          state.clipQueue.reduce((acc, c) => acc + (Number(c.duration) || 0), 0) * 100
+        ) / 100;
+        state.clipQueueErrorCount = state.clipQueue.filter((c) => Boolean(c.error)).length;
+        state.clipQueueError = null;
+        el.includePatterns.value = state.clipQueue.map((c) => c.name).join(", ");
+        updateClipChip();
+        renderClipQueue();
+      }
+
+      function moveClip(fromIdx, toIdx) {
+        const list = state.clipQueue.slice();
+        if (
+          fromIdx < 0 ||
+          toIdx < 0 ||
+          fromIdx >= list.length ||
+          toIdx >= list.length ||
+          fromIdx === toIdx
+        ) {
+          return;
+        }
+        const [moved] = list.splice(fromIdx, 1);
+        list.splice(toIdx, 0, moved);
+        commitClipQueueOrder(list);
+      }
+
+      function removeClipAt(idx) {
+        const list = state.clipQueue.slice();
+        if (idx < 0 || idx >= list.length) return;
+        list.splice(idx, 1);
+        commitClipQueueOrder(list);
+      }
+
+      function renderClipQueue() {
+        const container = el.clipQueueList;
+        if (!container) return;
+        container.innerHTML = "";
+        updateClipCoverageBadge();
+
+        if (state.clipQueueError) {
+          const empty = document.createElement("div");
+          empty.className = "clip-queue-empty error";
+          empty.textContent = state.clipQueueError;
+          container.appendChild(empty);
+          return;
+        }
+
+        const clips = state.clipQueue || [];
+        if (!clips.length) {
+          const empty = document.createElement("div");
+          empty.className = "clip-queue-empty";
+          empty.textContent =
+            "Select clips via Browse Folder or Choose Files to inspect duration, FPS, and drag-reorder shots.";
+          container.appendChild(empty);
+          return;
+        }
+
+        clips.forEach((clip, idx) => {
+          const card = document.createElement("div");
+          card.className = "clip-card" + (clip.error ? " has-error" : "");
+          card.draggable = true;
+          card.dataset.index = String(idx);
+
+          const grip = document.createElement("span");
+          grip.className = "clip-grip";
+          grip.textContent = "::";
+          grip.title = "Drag to reorder";
+
+          const shotTag = document.createElement("span");
+          shotTag.className = "clip-shot-tag";
+          shotTag.textContent = "shot" + (idx + 1);
+          shotTag.title = "Will sequence as " + clip.target_name;
+
+          const info = document.createElement("div");
+          info.className = "clip-info";
+          const nameEl = document.createElement("div");
+          nameEl.className = "clip-name";
+          nameEl.textContent = clip.name;
+          nameEl.title = clip.name;
+
+          const metaEl = document.createElement("div");
+          metaEl.className = "clip-meta";
+          if (clip.error) {
+            const errSpan = document.createElement("span");
+            errSpan.className = "meta-err";
+            errSpan.textContent = "Probe error: " + clip.error;
+            metaEl.appendChild(errSpan);
+          } else {
+            const dims = document.createElement("span");
+            dims.textContent = clip.width + "x" + clip.height;
+            const fps = document.createElement("span");
+            fps.textContent = clip.fps + "fps";
+            const dur = document.createElement("span");
+            dur.textContent = Number(clip.duration || 0).toFixed(2) + "s";
+            metaEl.appendChild(dims);
+            metaEl.appendChild(fps);
+            metaEl.appendChild(dur);
+            if (clip.has_audio) {
+              const muted = document.createElement("span");
+              muted.className = "meta-muted";
+              muted.textContent = "AUDIO MUTED";
+              metaEl.appendChild(muted);
+            }
+          }
+          info.appendChild(nameEl);
+          info.appendChild(metaEl);
+
+          const actions = document.createElement("div");
+          actions.className = "clip-actions";
+
+          const upBtn = document.createElement("button");
+          upBtn.type = "button";
+          upBtn.className = "clip-mini-btn";
+          upBtn.textContent = "▲";
+          upBtn.title = "Move up";
+          upBtn.disabled = idx === 0;
+          upBtn.addEventListener("click", (evt) => {
+            evt.stopPropagation();
+            moveClip(idx, idx - 1);
+          });
+
+          const downBtn = document.createElement("button");
+          downBtn.type = "button";
+          downBtn.className = "clip-mini-btn";
+          downBtn.textContent = "▼";
+          downBtn.title = "Move down";
+          downBtn.disabled = idx === clips.length - 1;
+          downBtn.addEventListener("click", (evt) => {
+            evt.stopPropagation();
+            moveClip(idx, idx + 1);
+          });
+
+          const removeBtn = document.createElement("button");
+          removeBtn.type = "button";
+          removeBtn.className = "clip-mini-btn remove";
+          removeBtn.textContent = "×";
+          removeBtn.title = "Remove from selection";
+          removeBtn.addEventListener("click", (evt) => {
+            evt.stopPropagation();
+            removeClipAt(idx);
+          });
+
+          actions.appendChild(upBtn);
+          actions.appendChild(downBtn);
+          actions.appendChild(removeBtn);
+
+          card.addEventListener("dragstart", (evt) => {
+            state.dragClipIndex = idx;
+            card.classList.add("dragging");
+            if (evt.dataTransfer) {
+              evt.dataTransfer.effectAllowed = "move";
+              evt.dataTransfer.setData("text/plain", String(idx));
+            }
+          });
+          card.addEventListener("dragover", (evt) => {
+            evt.preventDefault();
+            if (state.dragClipIndex !== null && state.dragClipIndex !== idx) {
+              card.classList.add("drag-over");
+            }
+          });
+          card.addEventListener("dragleave", () => {
+            card.classList.remove("drag-over");
+          });
+          card.addEventListener("drop", (evt) => {
+            evt.preventDefault();
+            card.classList.remove("drag-over");
+            const fromIdx = state.dragClipIndex;
+            state.dragClipIndex = null;
+            if (fromIdx !== null && fromIdx !== idx) {
+              moveClip(fromIdx, idx);
+            }
+          });
+          card.addEventListener("dragend", () => {
+            state.dragClipIndex = null;
+            card.classList.remove("dragging");
+            card.classList.remove("drag-over");
+          });
+
+          card.appendChild(grip);
+          card.appendChild(shotTag);
+          card.appendChild(info);
+          card.appendChild(actions);
+          container.appendChild(card);
+        });
+      }
+
+      async function refreshClipQueue() {
+        const bridge = api();
+        if (!bridge || typeof bridge.inspect_render_clips !== "function") return;
+        const seq = ++state.clipInspectSeq;
+        const includesRaw = el.includePatterns.value.trim();
+        if (!includesRaw) {
+          state.clipQueue = [];
+          state.clipQueueTotalDuration = 0;
+          state.clipQueueErrorCount = 0;
+          state.clipQueueError = null;
+          renderClipQueue();
+          return;
+        }
+        try {
+          const res = await bridge.inspect_render_clips(
+            el.rendersDir.value.trim(),
+            includesRaw,
+            el.excludePatterns.value.trim()
+          );
+          if (seq !== state.clipInspectSeq || !res) return;
+          if (!res.ok) {
+            state.clipQueue = [];
+            state.clipQueueTotalDuration = 0;
+            state.clipQueueErrorCount = 0;
+            state.clipQueueError = res.error || "No matching clips found.";
+            renderClipQueue();
+            return;
+          }
+          state.clipQueue = Array.isArray(res.clips) ? res.clips : [];
+          state.clipQueueTotalDuration = Number(res.total_duration || 0);
+          state.clipQueueErrorCount = Number(res.error_count || 0);
+          state.clipQueueError = null;
+          renderClipQueue();
+        } catch (err) {
+          if (seq !== state.clipInspectSeq) return;
+          state.clipQueue = [];
+          state.clipQueueError = "Unable to inspect clips.";
+          renderClipQueue();
+        }
+      }
+
+      function scheduleClipQueueRefresh() {
+        if (state.queueDebounce) window.clearTimeout(state.queueDebounce);
+        state.queueDebounce = window.setTimeout(refreshClipQueue, 180);
       }
 
       function updateDryRunUi() {
@@ -993,6 +1950,7 @@
           slug: el.trackSlug.value.trim(),
           bpm: el.targetBpm.value.trim(),
           duration: el.durationSeconds.value.trim(),
+          hook_start: el.hookStartSeconds.value.trim(),
           dry_run: el.dryRunToggle.checked,
         };
       }
@@ -1014,6 +1972,10 @@
             if (res.estimated_bpm) {
               el.targetBpm.value = res.estimated_bpm;
             }
+          }
+          if (res.waveform_generation && res.waveform_generation > state.lastWaveformGeneration) {
+            state.lastWaveformGeneration = res.waveform_generation;
+            applyWaveformPayload(res.waveform);
           }
           refreshControls();
         } catch (err) {
@@ -1090,9 +2052,11 @@
         if (init) {
           el.rendersDir.value = init.renders_dir || "";
           el.outputDir.value = init.output_dir || "";
+          el.excludePatterns.value = init.exclude_patterns || "";
           el.trackSlug.value = init.slug || "paper_dolls";
           el.targetBpm.value = init.bpm || "170.0";
           el.durationSeconds.value = init.duration || "40.0";
+          el.hookStartSeconds.value = init.hook_start || "";
           el.dryRunToggle.checked = Boolean(init.dry_run);
           if (init.icon_data_url) {
             el.brandBadge.innerHTML = "";
@@ -1103,6 +2067,9 @@
           }
           updateDryRunUi();
           updateClipChip();
+          updateHookModeUi();
+          renderClipQueue();
+          drawWaveform();
         }
         await pollBridge();
         if (!state.pollTimer) {
@@ -1111,22 +2078,193 @@
       }
 
       // Wire events
-      el.includePatterns.addEventListener("input", updateClipChip);
+      el.includePatterns.addEventListener("input", () => {
+        updateClipChip();
+        scheduleClipQueueRefresh();
+      });
+      el.excludePatterns.addEventListener("input", () => {
+        scheduleSavePreferences();
+        scheduleClipQueueRefresh();
+      });
+      el.rendersDir.addEventListener("change", () => {
+        scheduleSavePreferences();
+        scheduleClipQueueRefresh();
+      });
+      el.outputDir.addEventListener("change", scheduleSavePreferences);
+      el.refreshQueueBtn.addEventListener("click", refreshClipQueue);
+      el.resetPrefsBtn.addEventListener("click", async () => {
+        const bridge = api();
+        if (!bridge || typeof bridge.reset_preferences !== "function") return;
+        if (!window.confirm("Reset saved folders, exclude patterns, and Hook Length to factory defaults?")) return;
+        const res = await bridge.reset_preferences();
+        if (res && res.ok) {
+          el.rendersDir.value = res.renders_dir || "";
+          el.outputDir.value = res.output_dir || "";
+          el.durationSeconds.value = res.duration || "40.0";
+          el.excludePatterns.value = res.exclude_patterns || "";
+          updateHookModeUi();
+          drawWaveform();
+          refreshClipQueue();
+        }
+        pollBridge();
+      });
       el.dryRunToggle.addEventListener("change", updateDryRunUi);
 
       el.browseAudioBtn.addEventListener("click", async () => {
         const bridge = api();
         if (!bridge) return;
-        const res = await bridge.browse_audio();
+        const res = await bridge.browse_audio(el.durationSeconds.value.trim());
         if (res && res.ok && res.audio_path) {
           el.audioPath.value = res.audio_path;
           el.trackSlug.value = res.slug || el.trackSlug.value;
           el.targetBpm.value = res.default_bpm || "170.0";
+          state.manualHookStart = null;
+          el.hookStartSeconds.value = "";
+          applyWaveformPayload(null);
+          el.waveformPlaceholder.textContent = "Analyzing waveform, RMS hook window, and BPM...";
           state.bpmPending = true;
           refreshControls();
         }
         pollBridge();
       });
+
+      async function handleManualAudioPathLoad() {
+        const bridge = api();
+        const typedPath = el.audioPath.value.trim();
+        if (!bridge || !typedPath) return;
+        const res = await bridge.load_audio_path(typedPath, el.durationSeconds.value.trim());
+        if (res && res.ok && !res.unchanged) {
+          el.trackSlug.value = res.slug || el.trackSlug.value;
+          el.targetBpm.value = res.default_bpm || "170.0";
+          state.manualHookStart = null;
+          el.hookStartSeconds.value = "";
+          applyWaveformPayload(null);
+          el.waveformPlaceholder.textContent = "Analyzing waveform, RMS hook window, and BPM...";
+          state.bpmPending = true;
+          refreshControls();
+          pollBridge();
+        }
+      }
+
+      el.audioPath.addEventListener("blur", handleManualAudioPathLoad);
+      el.audioPath.addEventListener("keydown", (evt) => {
+        if (evt.key === "Enter") handleManualAudioPathLoad();
+      });
+
+      el.hookStartSeconds.addEventListener("input", () => {
+        const raw = el.hookStartSeconds.value.trim();
+        if (!raw) {
+          state.manualHookStart = null;
+        } else {
+          const parsed = Number.parseFloat(raw);
+          if (Number.isFinite(parsed) && parsed >= 0) {
+            state.manualHookStart = parsed;
+          }
+        }
+        updateHookModeUi();
+        drawWaveform();
+      });
+
+      el.durationSeconds.addEventListener("input", () => {
+        scheduleSavePreferences();
+        updateClipCoverageBadge();
+        if (state.durationDebounce) window.clearTimeout(state.durationDebounce);
+        state.durationDebounce = window.setTimeout(async () => {
+          const bridge = api();
+          if (!bridge || !state.waveform) {
+            updateHookModeUi();
+            drawWaveform();
+            return;
+          }
+          const res = await bridge.recalculate_auto_hook(el.durationSeconds.value.trim());
+          if (res && res.ok && state.waveform) {
+            state.waveform.auto_hook_start_s = res.auto_hook_start_s;
+            state.waveform.auto_hook_end_s = res.auto_hook_end_s;
+            state.waveform.max_hook_start_s = res.max_hook_start_s;
+            state.waveform.window_duration = res.window_duration;
+            state.waveform.window_exceeds_audio = res.window_exceeds_audio;
+            if (state.manualHookStart !== null && state.manualHookStart > res.max_hook_start_s) {
+              state.manualHookStart = res.max_hook_start_s;
+              el.hookStartSeconds.value = res.max_hook_start_s.toFixed(2);
+            }
+          }
+          updateHookModeUi();
+          drawWaveform();
+        }, 120);
+      });
+
+      el.autoRmsBtn.addEventListener("click", resetToAutoRms);
+
+      el.playHookBtn.addEventListener("click", () => {
+        const isPlaying = !el.audioPreview.paused && !el.audioPreview.ended;
+        if (isPlaying && state.playingHookOnly) {
+          pauseAudioPlayback();
+          return;
+        }
+        const active = getActiveHookWindow();
+        if (!active) return;
+        startPlaybackAt(active.start, true);
+      });
+
+      el.playToggleBtn.addEventListener("click", () => {
+        const isPlaying = !el.audioPreview.paused && !el.audioPreview.ended;
+        if (isPlaying && !state.playingHookOnly) {
+          pauseAudioPlayback();
+          return;
+        }
+        const active = getActiveHookWindow();
+        const cur = el.audioPreview.currentTime || 0;
+        const resumeTrack =
+          state.lastPlaybackMode === "track" &&
+          active &&
+          cur > 0.05 &&
+          cur < active.totalDuration - 0.1;
+        startPlaybackAt(resumeTrack ? cur : 0, false);
+      });
+
+      el.stopAudioBtn.addEventListener("click", () => stopAudioPlayback(true));
+
+      el.audioPreview.addEventListener("ended", () => stopAudioPlayback(true));
+
+      function pointerSec(evt) {
+        const rect = el.waveformWrap.getBoundingClientRect();
+        const ratio = Math.max(0, Math.min(1, (evt.clientX - rect.left) / Math.max(1, rect.width)));
+        return state.waveform ? ratio * state.waveform.duration : 0;
+      }
+
+      el.waveformWrap.addEventListener("pointerdown", (evt) => {
+        const active = getActiveHookWindow();
+        if (!active || active.exceedsAudio) return;
+        const clickSec = pointerSec(evt);
+        state.dragging = true;
+        if (clickSec >= active.start && clickSec <= active.end) {
+          state.dragOffsetSec = clickSec - active.start;
+        } else {
+          state.dragOffsetSec = 0;
+          setManualHookStart(clickSec);
+        }
+        if (el.waveformWrap.setPointerCapture) {
+          el.waveformWrap.setPointerCapture(evt.pointerId);
+        }
+      });
+
+      el.waveformWrap.addEventListener("pointermove", (evt) => {
+        if (!state.dragging) return;
+        const sec = pointerSec(evt);
+        setManualHookStart(sec - state.dragOffsetSec);
+      });
+
+      function endWaveformDrag(evt) {
+        if (!state.dragging) return;
+        state.dragging = false;
+        if (el.waveformWrap.releasePointerCapture && evt && evt.pointerId !== undefined) {
+          try { el.waveformWrap.releasePointerCapture(evt.pointerId); } catch (e) {}
+        }
+      }
+
+      el.waveformWrap.addEventListener("pointerup", endWaveformDrag);
+      el.waveformWrap.addEventListener("pointercancel", endWaveformDrag);
+      window.addEventListener("resize", drawWaveform);
 
       el.browseRendersBtn.addEventListener("click", async () => {
         const bridge = api();
@@ -1136,6 +2274,7 @@
           el.rendersDir.value = res.renders_dir;
           el.includePatterns.value = res.include_patterns || "";
           updateClipChip();
+          refreshClipQueue();
         }
         pollBridge();
       });
@@ -1147,6 +2286,7 @@
         if (res && res.ok && typeof res.include_patterns === "string") {
           el.includePatterns.value = res.include_patterns;
           updateClipChip();
+          refreshClipQueue();
         }
         pollBridge();
       });
