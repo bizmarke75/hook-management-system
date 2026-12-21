@@ -1,16 +1,16 @@
 # AGENTS.md — Hook Management System (`hook-management-system`)
 
-You are working on **Hook Management System (HMS)** (`bizmarke75/hook-management-system`), a Windows-first Python audio analysis, render shot sequencing, and DaVinci Resolve FCP 7 XML (`xmeml v5`) pipeline with a 337 West PyWebView Web-DAW desktop console (and `--tk` Tkinter fallback). Follow every rule below strictly.
+You are working on **Hook Management System (HMS)** (`bizmarke75/hook-management-system`), a Windows-first Python audio analysis, render shot sequencing, and DaVinci Resolve OpenTimelineIO (`.otio`) + FCP 7 XML (`xmeml v5`) pipeline with a 337 West PyWebView Web-DAW desktop console (and `--tk` Tkinter fallback). Follow every rule below strictly.
 
 ---
 
 ## 1. Architecture & Active Context
 
-* **Core Pipeline:** Step 0 RMS sliding-window hook & transient beat detector (`librosa`) → Step 1 zero-collision shot renamer → Step 2 24-bit PCM WAV trimmer (`soundfile`) → Step 3 metadata sync → Step 4 24fps FCP 7 XML (`xmeml v5`) timeline generator (`hms_master_gui.py`) with `ffprobe` metadata probing (`hms_metadata.py`).
-* **Desktop UI:** Default 337 West PyWebView Web-DAW Console (`hms_web_gui.py` + `hms_web_ui.html`) streamlined for **Hook Videos**, with classic Tkinter (`HMSMasterGUI`) retained behind `--tk` and automatic fallback. Experimental full-song, image-only still, and `.srt` sidecar modes remain available via backend/CLI (`--full-song`, `--image-only`, `--subtitles`).
-* **Recovery & CLI:** Transactional rollback store and manifest index under `rollback/` (`hms_manifest.py`, `hms_safety.py`), plus headless CLI and XML verifier (`hms_v31_patcher.py`).
-* **Packaging:** PyInstaller `--onedir` bundle (`hms_master_gui.spec`, `build_exe.py`), Inno Setup Windows installer (`installer/HMS.iss`), portable `.zip`, and Python wheel/sdist (`pyproject.toml`, `.github/workflows/build.yml`).
-* **Preserved Standards:** 24 fps FCP 7 XML (`xmeml v5`) interchange, `<slug>_master_trimmed.wav` output naming with legacy `<slug>_master_audio.wav` verification/restore compatibility, explicit clip-selection safety (never rename unselected files), and non-destructive dry-run behavior.
+* **Core Pipeline:** Step 0 RMS sliding-window hook & transient beat detector with optional manual `--hook-start` override (`librosa`) → Step 1 zero-collision shot renamer → Step 2 24-bit PCM WAV trimmer (`soundfile`) → Step 3 metadata sync → Step 4 24fps DaVinci Resolve OpenTimelineIO (`.otio`, primary — native `2.0` Stereo `A1` + Blue ruler markers) and FCP 7 XML (`xmeml v5`, fallback) timeline generator (`hms_master_gui.py`) with `ffprobe` metadata probing (`hms_metadata.py`).
+* **Desktop UI:** Default 337 West PyWebView Web-DAW Console (`hms_web_gui.py` + `hms_web_ui.html`) streamlined for **Hook Videos** with Waveform & Hook Audition (`Play Hook` / `Play Track` / `Stop` / drag-to-override), Visual Clip Queue (drag-and-drop reordering + cached `ffprobe` metadata), and persistent Studio Preferences (`StudioPreferencesStore`), with classic Tkinter (`HMSMasterGUI`) retained behind `--tk` and automatic fallback. Experimental full-song, image-only still, and `.srt` sidecar modes remain available via backend/CLI (`--full-song`, `--image-only`, `--subtitles`).
+* **Recovery & CLI:** Transactional rollback store, studio preferences, and manifest index under `rollback/` (`hms_manifest.py`, `hms_safety.py`), plus headless CLI and OTIO/XML verifiers (`hms_v31_patcher.py`).
+* **Packaging:** PyInstaller `--onedir` bundle (`hms_master_gui.spec`, `build_exe.py`), Inno Setup Windows installer (`installer/HMS.iss`), portable `.zip`, and Python wheel/sdist (`pyproject.toml`, `.github/workflows/build.yml` with EXE + wheel smoke tests).
+* **Preserved Standards:** 24 fps OpenTimelineIO (`.otio`) + FCP 7 XML (`xmeml v5`) interchange, `<slug>_master_trimmed.wav` output naming with legacy `<slug>_master_audio.wav` verification/restore compatibility, explicit clip-selection safety (never rename unselected files), and non-destructive dry-run behavior.
 * **Platform Constraint:** Windows-first (`pathlib.Path`, `ffprobe` on `PATH`, PyInstaller + Inno Setup). Never assume POSIX-only paths or shell behavior.
 
 ---
