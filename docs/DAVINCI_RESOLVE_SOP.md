@@ -1,9 +1,9 @@
 # 337 West Productions — HMS Operator Runbook
 
 **Document ID:** SOP-HMS-001
-**Project:** Hook Management System (HMS) v3.18
-**Target Platform:** DaVinci Resolve Free (v18.x / v19.x+) on Windows 10/11
-**Interchange Format:** Apple Final Cut Pro 7 XML (`xmeml v5`)
+**Project:** Hook Management System (HMS) v3.19
+**Target Platform:** DaVinci Resolve Free (v18.5+ / v19.x / v20.x) on Windows 10/11
+**Interchange Formats:** OpenTimelineIO (`.otio`, recommended — native `2.0` Stereo `A1` + ruler beat markers) & Apple Final Cut Pro 7 XML (`xmeml v5`, legacy fallback)
 **Timeline Standard:** Source-derived resolution | 24.0 fps | 40.000s hook by default (configurable Hook Length)
 
 This runbook covers the daily hook-video production workflow: set up the project, run HMS, verify the generated sequence, import it into DaVinci Resolve, and recover or correct a failed run. It keeps the final delivery/export settings in the same guide so operators can move seamlessly from generation to final export.
@@ -23,7 +23,8 @@ This runbook covers the daily hook-video production workflow: set up the project
 
 Before opening Resolve, confirm that HMS generated the expected files in the selected output folder:
 
-- `<slug>_davinci_timeline.xml` — Final Cut Pro 7 interchange XML (`xmeml` v5), imported into Resolve as a timeline
+- `<slug>_davinci_timeline.otio` — OpenTimelineIO timeline (**recommended** for Resolve v18.5+: imports `V1` video, automatic **`2.0` Stereo `A1`**, and Blue beat markers directly on the timeline ruler in one step)
+- `<slug>_davinci_timeline.xml` — Final Cut Pro 7 interchange XML (`xmeml` v5) legacy fallback
 - `<slug>_master_trimmed.wav` — 24-bit PCM WAV trimmed to the selected hook window (written atomically with PCM byte verification)
 - `<slug>_thebeats.txt` — transient beat timestamps
 - `<slug>_hooktimestamp.txt` — hook window start, end, and duration
@@ -105,14 +106,14 @@ Recovery is safety-checked and will stop if required renamed shots or backups ar
 
 ---
 
-## 5. Import the HMS XML into Resolve
+## 5. Import the HMS Timeline into Resolve
 
 1. Ensure the **Edit** page (`Shift + 4`) or **Media** page (`Shift + 2`) is active.
 2. Open the import dialog with `Ctrl + Shift + I`.
-3. Navigate to the output folder that contains the generated XML.
-4. Select `<slug>_davinci_timeline.xml` and click **Open**.
+3. Navigate to the output folder that contains the generated timelines.
+4. Select **`<slug>_davinci_timeline.otio`** (recommended for Resolve v18.5+) and click **Open**. *(Use `<slug>_davinci_timeline.xml` only if you need legacy FCP 7 XML — note that Resolve's FCP 7 XML importer defaults `A1` to `1.0` Mono, so right-click the `A1` track header → **Change Track Type to → Stereo** after XML import.)*
 
-When the **Load XML** dialog appears, use:
+When the **Load OTIO / Load XML** dialog appears, use:
 
 | Dialog option | Setting |
 | :--- | :--- |
@@ -133,7 +134,7 @@ Use the Edit page and confirm all of the following:
 
 - [ ] Hook timeline ruler ends at `00:00:40:00` (960 frames), or at your configured Hook Length
 - [ ] Audio begins at frame 0 and matches the trimmed master WAV
-- [ ] Trimmed master audio sits on A1; embedded render audio is muted and no shot-audio clips appear on A2
+- [ ] Trimmed master audio sits on A1 as **`2.0` Stereo** (automatic with `.otio`; if using legacy `.xml`, right-click `A1` → **Change Track Type to → Stereo**); embedded render audio is excluded and no shot-audio clips appear on A2
 - [ ] Shots appear in order from `shot1` to `shotN` with no black filler gaps
 - [ ] Blue marker pins span the full hook window and align with transient peaks
 - [ ] Sequence name and revision metadata are visible in the XML root and clip metadata
@@ -170,12 +171,12 @@ Before creating a release tag, close these validation gaps against the exact can
 
 - Run all module self-tests (`python <module>.py --selftest` for `hms_manifest.py`, `hms_safety.py`, `hms_metadata.py`, `hms_v31_patcher.py`, `hms_master_gui.py`, `hms_web_gui.py`, `build_exe.py`) and `python -m unittest discover -s tests -v`.
 - On a clean Windows environment, launch the packaged EXE (Web-DAW Console and `--tk` fallback) and smoke-test waveform audition, Visual Clip Queue reordering, dry run, and verify-only.
-- Inspect the portable ZIP and installer contents and confirm version labels match the `v3.18` tag.
+- Inspect the portable ZIP and installer contents and confirm version labels match the `v3.19` tag.
 - Exercise include/exclude ordering and a custom output directory with representative media.
 - Complete a restore drill using a disposable run with both pre-existing output files and renamed clips; confirm the restore returns each item to its prior state.
 - Keep the working-directory `rollback/` folder available for recovery, but exclude it from source and release artifacts; test recovery when a backup or destination is missing or occupied. The app restore covers run outputs and clip renames; it is not a documented rollback mechanism for published installers or releases.
-- Import the generated XML and relink media in the current production Resolve version before release approval.
+- Import the generated `.otio` (and `.xml` fallback) and verify media relinking in the current production Resolve version before release approval.
 
-These are release gates for packaged HMS builds. The FCP 7 XML hook-video import workflow was manually verified in DaVinci Resolve on HMS v3.17; re-confirm Resolve import whenever XML generation logic changes before tagging a new production release.
+These are release gates for packaged HMS builds. Both `.otio` (`V1` video + automatic `2.0` Stereo `A1` + Blue ruler markers) and FCP 7 XML fallback were manually verified in DaVinci Resolve on HMS v3.19; re-confirm Resolve import whenever timeline generation logic changes before tagging a new production release.
 
 ---

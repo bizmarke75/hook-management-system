@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 WEB_UI_FILENAME = "hms_web_ui.html"
 ICON_FILENAME = "337west_icon.ico"
-WINDOW_TITLE = "HMS v3.18 - 337 West Productions"
+WINDOW_TITLE = "HMS v3.19 - 337 West Productions"
 WINDOW_BG_HEX = "#090b10"
 
 
@@ -1009,7 +1009,12 @@ class HMSWebBridge:
                 hook_start_s=hook_start_s,
             )
             if xml_path:
-                self._log("Ready for DaVinci Resolve import (Ctrl + Shift + I).")
+                otio_name = Path(xml_path).with_suffix(".otio").name
+                self._log(
+                    f"Ready for DaVinci Resolve import (Ctrl + Shift + I): "
+                    f"import {otio_name} for native 2.0 Stereo A1 + ruler beat markers "
+                    f"(or {Path(xml_path).name} for legacy FCP 7 XML)."
+                )
                 if subtitle_path:
                     self._log(
                         "Import the generated _subtitles.srt as a separate subtitle "
@@ -1246,7 +1251,7 @@ def launch_web_gui(
         output_dir=output_dir,
         log_capture=capture,
     )
-    print("[INFO] HMS v3.18 Hook Video Console ready (24.0 fps | FCP 7 XML v5 | 24-bit PCM).")
+    print("[INFO] HMS v3.19 Hook Video Console ready (24.0 fps | OTIO + FCP 7 XML | 24-bit PCM).")
 
     window = webview.create_window(
         title=WINDOW_TITLE,

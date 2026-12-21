@@ -2,6 +2,20 @@
 
 All notable changes to the Hook Management System (HMS) project will be documented in this file.
 
+## [v3.19] - 2026-12-21
+
+### Added
+- Add native **OpenTimelineIO (`.otio`)** timeline export (`<slug>_davinci_timeline.otio`) in Step 4 (`build_davinci_otio_timeline` / `write_davinci_otio` in `hms_master_gui.py`), giving DaVinci Resolve v18.5+ a single-click `Ctrl + Shift + I` import with **V1 video shots** (embedded shot audio excluded), **automatic `2.0` Stereo `A1`** (`Resolve_OTIO: {"Audio Type": "Stereo"}` for 2-channel WAVs or `"Mono"` for 1-channel), and **Blue transient beat markers directly on the timeline ruler**.
+- Add `verify_davinci_otio` in `hms_v31_patcher.py` and wire it into `verify_pipeline_outputs` (backward-compatible with legacy XML-only runs).
+- Include `_davinci_timeline.otio` in `RollbackStore.OUTPUT_SUFFIXES` and run manifests (`hms_safety.py`) for full dry-run preview, overwrite backup, and rollback restoration.
+- Add regression tests for `.otio` generation, stereo/mono `Resolve_OTIO` metadata, ruler marker bounds validation, `.otio` rollback backup/restore, and Resolve-native FCP 7 XML stereo metadata.
+
+### Fixed
+- Remove `<outputchannelindex>1</outputchannelindex>` from stereo FCP 7 XML `<track>` nodes and emit `<channelcount>2</channelcount>` directly under `<file><media><audio>` to match DaVinci Resolve's native FCP 7 XML export (preventing stereo WAV metadata from being forced to single-channel output in the legacy `.xml` fallback).
+
+### Changed
+- Update Web-DAW console telemetry (`EXPORT OTIO + XML`), Step 4 button (`OTIO / XML`), completion logs, `pyproject.toml` (`3.19.0`), installer defaults, README, SOP runbook, and editor onboarding docs to recommend `<slug>_davinci_timeline.otio` as the primary DaVinci Resolve v18.5+ import format while preserving `<slug>_davinci_timeline.xml` as a fallback.
+
 ## [v3.18] - 2026-12-17
 
 ### Added

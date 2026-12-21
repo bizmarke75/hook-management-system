@@ -1,6 +1,7 @@
 """Command-line entry point for HMS pipeline and recovery operations."""
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -162,9 +163,20 @@ def verify_davinci_xml(xml_path_str: str) -> bool:
             f"found {a_dur}."
         )
         return False
+
+    file_channels = (audio_clip.findtext("./file/media/audio/channelcount") or "").strip()
+    track_out_ch = (audio_tracks[0].findtext("outputchannelindex") or "").strip()
+    if file_channels == "2" and track_out_ch == "1":
+        print(
+            "[ERROR] Stereo master audio track must not declare <outputchannelindex>1</outputchannelindex> "
+            "(forces 1.0 Mono in DaVinci Resolve)."
+        )
+        return False
+
+    channel_label = f"Stereo (2.0)" if file_channels == "2" else "Mono/Legacy"
     print(
         f"[INFO] Audio track duration confirmed: {a_dur} frames "
-        f"({a_dur / fps:.3f}s @ {fps}fps)."
+        f"({a_dur / fps:.3f}s @ {fps}fps, {channel_label})."
     )
 
     # Verify the master WAV and preserve validation for legacy linked shot audio.
@@ -278,6 +290,123 @@ def verify_davinci_xml(xml_path_str: str) -> bool:
         )
 
     print("[SUCCESS] XML timeline verification passed with zero schema or continuity errors.")
+    return True
+
+
+def verify_davinci_otio(otio_path_str: str) -> bool:
+    """Audit an OpenTimelineIO (.otio) timeline for Resolve v18.5+ stereo and marker integrity."""
+    otio_path = Path(otio_path_str).resolve()
+    print(f"[RUN] Auditing OpenTimelineIO timeline: {otio_path}")
+
+    if not otio_path.is_file():
+        print(f"[ERROR] OTIO file does not exist on disk: {otio_path}")
+        return False
+
+    try:
+        data = json.loads(otio_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"[ERROR] OTIO JSON parse error: {exc}")
+        return False
+
+    if not isinstance(data, dict) or data.get("OTIO_SCHEMA") != "Timeline.1":
+        print("[ERROR] OTIO root must be a Timeline.1 object.")
+        return False
+
+    global_start = data.get("global_start_time") or {}
+    try:
+        fps = float(global_start.get("rate", 0))
+    except (TypeError, ValueError):
+        fps = 0.0
+    if abs(fps - 24.0) > 1e-6:
+        print(f"[ERROR] OTIO timebase mismatch: expected 24.0 fps, found {fps}.")
+        return False
+
+    tracks_stack = data.get("tracks")
+    if not isinstance(tracks_stack, dict) or tracks_stack.get("OTIO_SCHEMA") != "Stack.1":
+        print("[ERROR] OTIO missing valid Stack.1 tracks container.")
+        return False
+
+    children = tracks_stack.get("children") or []
+    video_tracks = [t for t in children if isinstance(t, dict) and t.get("kind") == "Video"]
+    audio_tracks = [t for t in children if isinstance(t, dict) and t.get("kind") == "Audio"]
+    if len(video_tracks) != 1 or len(audio_tracks) != 1:
+        print(
+            f"[ERROR] Expected 1 Video track and 1 Audio track in OTIO; "
+            f"found {len(video_tracks)} Video and {len(audio_tracks)} Audio."
+        )
+        return False
+
+    video_clips = video_tracks[0].get("children") or []
+    if not video_clips:
+        print("[ERROR] No video clips found on OTIO Video 1 track.")
+        return False
+
+    total_video_frames = 0.0
+    for idx, clip in enumerate(video_clips, start=1):
+        if not isinstance(clip, dict) or clip.get("OTIO_SCHEMA") != "Clip.2":
+            print(f"[ERROR] Invalid OTIO video clip entry at index {idx}.")
+            return False
+        dur_obj = ((clip.get("source_range") or {}).get("duration")) or {}
+        try:
+            clip_frames = float(dur_obj.get("value", 0))
+            clip_rate = float(dur_obj.get("rate", 0))
+        except (TypeError, ValueError):
+            clip_frames = clip_rate = 0.0
+        if clip_frames <= 0 or abs(clip_rate - 24.0) > 1e-6:
+            print(f"[ERROR] Invalid OTIO video clip timing on '{clip.get('name', idx)}'.")
+            return False
+        total_video_frames += clip_frames
+
+    audio_track = audio_tracks[0]
+    resolve_audio_meta = (audio_track.get("metadata") or {}).get("Resolve_OTIO") or {}
+    audio_type = resolve_audio_meta.get("Audio Type")
+    if audio_type not in ("Stereo", "Mono"):
+        print(f"[ERROR] OTIO Audio 1 missing valid Resolve_OTIO Audio Type (got {audio_type!r}).")
+        return False
+
+    audio_clips = audio_track.get("children") or []
+    if len(audio_clips) != 1:
+        print(f"[ERROR] Expected 1 master audio clip on OTIO Audio 1, found {len(audio_clips)}.")
+        return False
+    audio_clip = audio_clips[0]
+    audio_name = str(audio_clip.get("name") or "")
+    if not audio_name.endswith((MASTER_AUDIO_SUFFIX, LEGACY_MASTER_AUDIO_SUFFIX)):
+        print(f"[ERROR] OTIO Audio 1 must reference the master audio WAV (got {audio_name!r}).")
+        return False
+    a_dur_obj = ((audio_clip.get("source_range") or {}).get("duration")) or {}
+    try:
+        audio_frames = float(a_dur_obj.get("value", -1))
+    except (TypeError, ValueError):
+        audio_frames = -1.0
+    if abs(audio_frames - total_video_frames) > 1e-3:
+        print(
+            f"[ERROR] OTIO audio duration mismatch: expected {total_video_frames} frames, "
+            f"found {audio_frames}."
+        )
+        return False
+
+    markers = tracks_stack.get("markers") or []
+    for marker in markers:
+        if not isinstance(marker, dict) or marker.get("OTIO_SCHEMA") != "Marker.2":
+            print("[ERROR] Invalid Marker.2 entry in OTIO timeline ruler markers.")
+            return False
+        m_start = ((marker.get("marked_range") or {}).get("start_time")) or {}
+        try:
+            frame_val = float(m_start.get("value", -1))
+        except (TypeError, ValueError):
+            frame_val = -1.0
+        if frame_val < 0 or frame_val >= total_video_frames:
+            print(
+                f"[ERROR] OTIO ruler marker '{marker.get('name', '')}' frame {frame_val} "
+                f"is outside [0, {total_video_frames})."
+            )
+            return False
+
+    print(
+        f"[SUCCESS] OTIO timeline verified: {len(video_clips)} video clip(s), "
+        f"{int(round(total_video_frames))} frames @ 24fps, Audio 1={audio_type}, "
+        f"{len(markers)} ruler marker(s)."
+    )
     return True
 
 
@@ -555,6 +684,69 @@ def run_selftest() -> bool:
                 "</sequence></xmeml>",
             )
             assert verify_davinci_xml(str(valid_xml)) is True
+
+            valid_otio = root / "valid.otio"
+            write_text_atomic(
+                valid_otio,
+                json.dumps(
+                    {
+                        "OTIO_SCHEMA": "Timeline.1",
+                        "name": "demo_davinci_timeline",
+                        "global_start_time": {"OTIO_SCHEMA": "RationalTime.1", "rate": 24.0, "value": 0.0},
+                        "tracks": {
+                            "OTIO_SCHEMA": "Stack.1",
+                            "markers": [
+                                {
+                                    "OTIO_SCHEMA": "Marker.2",
+                                    "name": "Beat 1",
+                                    "color": "BLUE",
+                                    "marked_range": {
+                                        "OTIO_SCHEMA": "TimeRange.1",
+                                        "start_time": {"OTIO_SCHEMA": "RationalTime.1", "rate": 24.0, "value": 12.0},
+                                        "duration": {"OTIO_SCHEMA": "RationalTime.1", "rate": 24.0, "value": 1.0},
+                                    },
+                                }
+                            ],
+                            "children": [
+                                {
+                                    "OTIO_SCHEMA": "Track.1",
+                                    "kind": "Video",
+                                    "children": [
+                                        {
+                                            "OTIO_SCHEMA": "Clip.2",
+                                            "name": "shot1.mp4",
+                                            "source_range": {
+                                                "OTIO_SCHEMA": "TimeRange.1",
+                                                "start_time": {"OTIO_SCHEMA": "RationalTime.1", "rate": 24.0, "value": 0.0},
+                                                "duration": {"OTIO_SCHEMA": "RationalTime.1", "rate": 24.0, "value": 240.0},
+                                            },
+                                        }
+                                    ],
+                                },
+                                {
+                                    "OTIO_SCHEMA": "Track.1",
+                                    "kind": "Audio",
+                                    "metadata": {"Resolve_OTIO": {"Audio Type": "Stereo"}},
+                                    "children": [
+                                        {
+                                            "OTIO_SCHEMA": "Clip.2",
+                                            "name": "demo_master_trimmed.wav",
+                                            "source_range": {
+                                                "OTIO_SCHEMA": "TimeRange.1",
+                                                "start_time": {"OTIO_SCHEMA": "RationalTime.1", "rate": 24.0, "value": 0.0},
+                                                "duration": {"OTIO_SCHEMA": "RationalTime.1", "rate": 24.0, "value": 240.0},
+                                            },
+                                        }
+                                    ],
+                                },
+                            ],
+                        },
+                    }
+                )
+                + "\n",
+            )
+            assert verify_davinci_otio(str(valid_otio)) is True
+            assert verify_davinci_otio(str(root / "missing.otio")) is False
 
         parser = build_argument_parser()
         parsed = parser.parse_args(

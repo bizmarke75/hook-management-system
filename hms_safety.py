@@ -46,6 +46,7 @@ def validate_slug(slug: str) -> str:
 _DRY_RUN = ContextVar("hms_dry_run", default=False)
 MASTER_AUDIO_SUFFIX = "_master_trimmed.wav"
 LEGACY_MASTER_AUDIO_SUFFIX = "_master_audio.wav"
+OTIO_TIMELINE_SUFFIX = "_davinci_timeline.otio"
 SUBTITLE_SUFFIX = "_subtitles.srt"
 
 
@@ -95,6 +96,7 @@ class RollbackStore(ManifestStore):
         "_thebeats.txt",
         MASTER_AUDIO_SUFFIX,
         "_davinci_timeline.xml",
+        OTIO_TIMELINE_SUFFIX,
         SUBTITLE_SUFFIX,
     )
 
@@ -135,6 +137,7 @@ class RollbackStore(ManifestStore):
                 "renders_dir": str(Path(renders_dir).resolve()),
                 "output_dir": str(output_dir),
                 "xml": f"{slug}_davinci_timeline.xml",
+                "otio": f"{slug}{OTIO_TIMELINE_SUFFIX}",
                 "wav": f"{slug}{MASTER_AUDIO_SUFFIX}",
                 "beats": f"{slug}_thebeats.txt",
                 "hooktimestamp": f"{slug}_hooktimestamp.txt",

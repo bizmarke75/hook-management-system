@@ -1,8 +1,8 @@
 # Hook Management System (HMS)
 
-Version: v3.18
+Version: v3.19
 
-Automated Python pipeline and **337 West Web-DAW** desktop console (PyWebView, with `--tk` Tkinter fallback) for syncing AI-generated music hooks, transient beat markers, and video shots into DaVinci Resolve using FCP 7 XML (`xmeml v5`) interchange.
+Automated Python pipeline and **337 West Web-DAW** desktop console (PyWebView, with `--tk` Tkinter fallback) for syncing AI-generated music hooks, transient beat markers, and video shots into DaVinci Resolve using **OpenTimelineIO (`.otio`, native `2.0` Stereo + ruler markers)** and FCP 7 XML (`xmeml v5`) interchange.
 
 ## Overview
 
@@ -12,7 +12,7 @@ HMS is a production-oriented Python workflow focused on **hook videos** that hel
 - detect the strongest hook window using RMS energy and transient analysis (clamped safely to native audio length)
 - rename and sequence selected render shots naturally and safely without touching unselected files
 - trim the master audio to the exact hook section as 24-bit PCM WAV with atomic zero-byte write protection
-- generate a DaVinci Resolve-compatible 24fps FCP 7 XML timeline with probed source metadata and the trimmed master audio on A1 (embedded shot audio muted)
+- generate DaVinci Resolve-compatible 24fps timelines in both **OpenTimelineIO (`.otio`, recommended for Resolve v18.5+ — automatic `2.0` Stereo `A1`, V1 video with embedded audio excluded, and Blue beat markers on the timeline ruler)** and FCP 7 XML (`xmeml v5`) fallback
 - preview pipeline work with dry run, verify generated outputs, and recover prior runs from transactional manifests and backups
 - package the app into a Windows desktop executable, installer, portable ZIP, and Python wheel
 
@@ -92,7 +92,7 @@ This generates a Windows executable in the `dist` directory.
 Install the wheel attached to a GitHub Release with Python 3.10 or later:
 
 ```powershell
-python -m pip install .\hook_management_system-3.18.0-py3-none-any.whl
+python -m pip install .\hook_management_system-3.19.0-py3-none-any.whl
 hms
 ```
 
@@ -104,7 +104,7 @@ Launching `python hms_master_gui.py` (or `hms`) opens the **337 West Web-DAW Con
 
 The console includes a **DRY RUN** toggle, **VERIFY ONLY**, **Open** output folder shortcut, an in-app **LIST RUNS** / **RESTORE RUN** snapshot history modal, **ROLLBACK LAST**, a **Visual Clip Queue** (showing per-clip `ffprobe` resolution, FPS, duration, total footage vs. hook length, and drag-and-drop / arrow reordering synced directly to **Include Clips**), and automatic **Studio Preferences** persistence (`%LOCALAPPDATA%\Hook Management System\settings.json`, with a **Reset Defaults** button). Run manifests, rename maps, and overwritten-output backups are stored under `rollback/`. All generated files (`.json`, `.txt`, `.xml`, `.wav`, `.srt`) use atomic zero-byte-protected writes (`flush` + `os.fsync` + size verification + `os.replace`).
 
-Use the **Output Dir** field to choose where generated hook timestamps, beat markers, the trimmed WAV, and timeline XML are saved (default: `output/` in the current working directory). The trimmed file is named `<slug>_master_trimmed.wav`; the timeline XML is `<slug>_davinci_timeline.xml`.
+Use the **Output Dir** field to choose where generated hook timestamps, beat markers, the trimmed WAV, and timelines are saved (default: `output/` in the current working directory). The trimmed file is named `<slug>_master_trimmed.wav`; the primary DaVinci Resolve v18.5+ timeline is `<slug>_davinci_timeline.otio` (with `<slug>_davinci_timeline.xml` also saved as an FCP 7 XML v5 fallback).
 
 When you select a new master audio file with **Browse Audio**, HMS computes a waveform + RMS preview, highlights the auto-detected hook window, and estimates **Target BPM** in the background. You can audition the hook or full track directly inside the console (**Play Hook** / **Play Track**), drag the waveform or type a **Hook Start (s)** value to override the automatic RMS window, or click **Auto RMS** to snap back to the strongest energy peak. The complete-pipeline and Step 0 controls stay locked until estimation finishes. You can edit the estimate before running. If estimation fails, HMS visibly warns and uses the 170 BPM default rather than keeping a previous track's value. Recognized trailing suffixes (`_master`, `_master_audio`, `_master_trimmed`, `_master_mix`, `_trimmed`) are stripped automatically when deriving the track slug.
 
@@ -144,7 +144,7 @@ Start here for the day-to-day production flow:
 - [`docs/DAVINCI_RESOLVE_SOP.md`](docs/DAVINCI_RESOLVE_SOP.md) — concise operator runbook for HMS execution, Resolve import, verification, recovery, and final export
 - [`docs/EDITOR_ONBOARDING.md`](docs/EDITOR_ONBOARDING.md) — onboarding guide for new editors/operators
 
-The FCP 7 XML hook-video import workflow was manually verified in DaVinci Resolve on HMS v3.17. The GitHub Actions workflow runs all module `--selftest` drivers, the full regression test suite, and packaged EXE + wheel smoke tests, and builds release packages, but does not import a generated timeline into DaVinci Resolve.
+Both the **OpenTimelineIO (`.otio`)** import (native `2.0` Stereo `A1` + V1 video + Blue timeline ruler beat markers) and FCP 7 XML fallback were manually verified in DaVinci Resolve on HMS v3.19. The GitHub Actions workflow runs all module `--selftest` drivers, the full regression test suite, and packaged EXE + wheel smoke tests, and builds release packages, but does not import a generated timeline into DaVinci Resolve.
 
 ## Changelog
 

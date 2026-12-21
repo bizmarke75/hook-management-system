@@ -1,6 +1,6 @@
-# HMS Editor / Operator Onboarding (v3.18)
+# HMS Editor / Operator Onboarding (v3.19)
 
-This guide is for new operators and editors working with the **Hook Management System (HMS v3.18)** hook-video pipeline for the first time: prepare media, run HMS safely in the **337 West Web-DAW Console**, confirm the generated timeline, and know how to recover.
+This guide is for new operators and editors working with the **Hook Management System (HMS v3.19)** hook-video pipeline for the first time: prepare media, run HMS safely in the **337 West Web-DAW Console**, confirm the generated timeline, and know how to recover.
 
 ## 1. Prerequisites
 
@@ -52,9 +52,10 @@ python hms_master_gui.py
 
 A healthy HMS run should produce:
 
-- `<slug>_master_trimmed.wav` — trimmed master audio
+- `<slug>_master_trimmed.wav` — trimmed 24-bit stereo master audio
 - `<slug>_thebeats.txt` — beat marker timestamps
-- `<slug>_davinci_timeline.xml` — DaVinci Resolve timeline
+- `<slug>_davinci_timeline.otio` — primary DaVinci Resolve v18.5+ timeline (V1 video + automatic `2.0` Stereo `A1` + Blue beat markers on the ruler)
+- `<slug>_davinci_timeline.xml` — FCP 7 XML (`xmeml v5`) legacy fallback
 - ordered shot files with their source extensions and no unexpected collisions
 
 Use **VERIFY ONLY** or the `--verify-only` CLI option to check existing output without rewriting it. A successful HMS run does not replace the Resolve import and timeline checks below.
@@ -65,8 +66,8 @@ After HMS finishes:
 
 1. Open a new Resolve project named `HMS_<SLUG>_MASTER`.
 2. Set the project timebase to `24 fps` before importing.
-3. Import the generated XML from the output directory.
-4. Confirm the sequence ends at `00:00:40:00` and the audio begins at frame 0.
+3. Import `<slug>_davinci_timeline.otio` from the output directory (`Ctrl + Shift + I`) for automatic `2.0` Stereo `A1` and Blue ruler beat markers. *(If using `<slug>_davinci_timeline.xml` fallback instead, right-click `A1` → **Change Track Type to → Stereo** after import.)*
+4. Confirm the sequence ends at `00:00:40:00`, `A1` shows **`2.0`**, and the audio begins at frame 0.
 5. Check that the shots are ordered correctly and the markers align with the hook window.
 6. If clips appear as offline, relink them to the render directory or the selected output folder.
 

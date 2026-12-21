@@ -1,5 +1,5 @@
 """
-337 West Productions - Hook Management System (HMS) v3.18
+337 West Productions - Hook Management System (HMS) v3.19
 Module: hms_master_gui.py
 Architecture: PyWebView 337 West Web-DAW + Tkinter Fallback | SoundFile 24-bit Trimmer | Librosa Beat Tracker
 Target: DaVinci Resolve Free 24fps FCP 7 XML (xmeml v5) Interchange
@@ -8,6 +8,7 @@ Standard: modular-python-builder
 
 import argparse
 import fnmatch
+import json
 import logging
 import math
 import os
@@ -28,6 +29,7 @@ from hms_manifest import ManifestStore, StudioPreferencesStore, write_text_atomi
 from hms_safety import (
     LEGACY_MASTER_AUDIO_SUFFIX,
     MASTER_AUDIO_SUFFIX,
+    OTIO_TIMELINE_SUFFIX,
     RollbackStore,
     SUBTITLE_SUFFIX,
     is_dry_run,
@@ -575,12 +577,71 @@ def _append_clip_link(
     media_type: str,
     track_index: int,
     clip_index: int,
+    group_index: int | None = None,
 ) -> None:
     link = ET.SubElement(clip_item, "link")
     ET.SubElement(link, "linkclipref").text = clip_ref
     ET.SubElement(link, "mediatype").text = media_type
     ET.SubElement(link, "trackindex").text = str(track_index)
     ET.SubElement(link, "clipindex").text = str(clip_index)
+    if group_index is not None:
+        ET.SubElement(link, "groupindex").text = str(group_index)
+
+
+def _append_master_audio_tracks(
+    media: ET.Element,
+    audio_wav: Path,
+    total_frames: int,
+    fps: int,
+    sample_rate: int,
+    channel_count: int,
+    audio_depth: int,
+) -> None:
+    """Append Resolve-native FCP 7 XML master audio track preserving stereo (2.0) or mono (1.0)."""
+    effective_channels = 2 if int(channel_count) >= 2 else 1
+    audio_el = ET.SubElement(media, "audio")
+    ET.SubElement(audio_el, "numOutputChannels").text = str(effective_channels)
+
+    audio_format = ET.SubElement(audio_el, "format")
+    audio_sample_chars = ET.SubElement(audio_format, "samplecharacteristics")
+    ET.SubElement(audio_sample_chars, "depth").text = str(audio_depth)
+    ET.SubElement(audio_sample_chars, "samplerate").text = str(sample_rate)
+    ET.SubElement(audio_sample_chars, "channelcount").text = str(effective_channels)
+
+    track_node = ET.SubElement(audio_el, "track")
+    ET.SubElement(track_node, "enabled").text = "TRUE"
+    ET.SubElement(track_node, "locked").text = "FALSE"
+    # Omit <outputchannelindex> on stereo tracks so DaVinci Resolve imports A1 as 2.0 Stereo
+    # rather than forcing it to a 1.0 Mono channel-1 track.
+    if effective_channels == 1:
+        ET.SubElement(track_node, "outputchannelindex").text = "1"
+
+    clip_item = ET.SubElement(track_node, "clipitem", {"id": "master-audio"})
+    ET.SubElement(clip_item, "name").text = audio_wav.name
+    ET.SubElement(clip_item, "enabled").text = "TRUE"
+    ET.SubElement(clip_item, "duration").text = str(total_frames)
+    _append_rate(clip_item, fps)
+    ET.SubElement(clip_item, "in").text = "0"
+    ET.SubElement(clip_item, "out").text = str(total_frames)
+    ET.SubElement(clip_item, "start").text = "0"
+    ET.SubElement(clip_item, "end").text = str(total_frames)
+
+    audio_file_node = ET.SubElement(clip_item, "file", {"id": "file-master-audio"})
+    ET.SubElement(audio_file_node, "name").text = audio_wav.name
+    ET.SubElement(audio_file_node, "pathurl").text = _file_path_url(audio_wav)
+    _append_rate(audio_file_node, fps)
+    ET.SubElement(audio_file_node, "duration").text = str(total_frames)
+    audio_media = ET.SubElement(audio_file_node, "media")
+    audio_container = ET.SubElement(audio_media, "audio")
+    ET.SubElement(audio_container, "channelcount").text = str(effective_channels)
+    sample_chars = ET.SubElement(audio_container, "samplecharacteristics")
+    ET.SubElement(sample_chars, "depth").text = str(audio_depth)
+    ET.SubElement(sample_chars, "samplerate").text = str(sample_rate)
+    ET.SubElement(sample_chars, "channelcount").text = str(effective_channels)
+
+    source_track = ET.SubElement(clip_item, "sourcetrack")
+    ET.SubElement(source_track, "mediatype").text = "audio"
+    ET.SubElement(source_track, "trackindex").text = "1"
 
 
 def _file_path_url(path: Path) -> str:
@@ -588,6 +649,185 @@ def _file_path_url(path: Path) -> str:
     if not normalized_path.startswith("/"):
         normalized_path = f"/{normalized_path}"
     return f"file://localhost{urllib.parse.quote(normalized_path, safe='/:')}"
+
+
+def _file_uri_otio(path: Path) -> str:
+    normalized_path = str(path.resolve()).replace("\\", "/")
+    if not normalized_path.startswith("/"):
+        normalized_path = f"/{normalized_path}"
+    return f"file://{urllib.parse.quote(normalized_path, safe='/:')}"
+
+
+def build_davinci_otio_timeline(
+    slug: str,
+    video_entries: Sequence[tuple[Path, dict, int]],
+    audio_wav: Path,
+    beats: Sequence[float],
+    total_frames: int,
+    fps: int,
+    sample_rate: int,
+    channel_count: int,
+) -> dict:
+    """Build an OpenTimelineIO (Timeline.1) dictionary for DaVinci Resolve v18.5+."""
+    rate = float(fps)
+
+    def _rtime(value: float, r: float = rate) -> dict:
+        return {"OTIO_SCHEMA": "RationalTime.1", "rate": float(r), "value": float(value)}
+
+    def _trange(start: float, dur: float, r: float = rate) -> dict:
+        return {
+            "OTIO_SCHEMA": "TimeRange.1",
+            "start_time": _rtime(start, r),
+            "duration": _rtime(dur, r),
+        }
+
+    video_clips = []
+    for v_file, video_meta, clip_dur in video_entries:
+        if clip_dur <= 0:
+            continue
+        is_still = v_file.suffix.lower() in IMAGE_EXTENSIONS
+        if is_still:
+            avail_rate = rate
+            avail_frames = float(clip_dur)
+        else:
+            _, _, actual_source_fps = _fcpxml_rate(video_meta["fps"])
+            avail_rate = float(actual_source_fps)
+            avail_frames = float(
+                max(1, int(round(max(float(video_meta["duration"]), clip_dur / rate) * avail_rate)))
+            )
+        video_clips.append(
+            {
+                "OTIO_SCHEMA": "Clip.2",
+                "name": v_file.name,
+                "source_range": _trange(0, clip_dur, rate),
+                "effects": [],
+                "markers": [],
+                "enabled": True,
+                "media_references": {
+                    "DEFAULT_MEDIA": {
+                        "OTIO_SCHEMA": "ExternalReference.1",
+                        "name": v_file.name,
+                        "target_url": _file_uri_otio(v_file),
+                        "available_range": _trange(0, avail_frames, avail_rate),
+                        "metadata": {},
+                    }
+                },
+                "active_media_reference_key": "DEFAULT_MEDIA",
+                "metadata": {},
+            }
+        )
+
+    sr_float = float(sample_rate)
+    audio_samples = max(1, int(round((total_frames / rate) * sr_float)))
+    audio_clip = {
+        "OTIO_SCHEMA": "Clip.2",
+        "name": audio_wav.name,
+        "source_range": _trange(0, total_frames, rate),
+        "effects": [],
+        "markers": [],
+        "enabled": True,
+        "media_references": {
+            "DEFAULT_MEDIA": {
+                "OTIO_SCHEMA": "ExternalReference.1",
+                "name": audio_wav.name,
+                "target_url": _file_uri_otio(audio_wav),
+                "available_range": _trange(0, audio_samples, sr_float),
+                "metadata": {},
+            }
+        },
+        "active_media_reference_key": "DEFAULT_MEDIA",
+        "metadata": {},
+    }
+
+    otio_markers = []
+    for idx, beat_sec in enumerate(beats, start=1):
+        marker_frame = int(round(beat_sec * fps))
+        if 0 <= marker_frame < total_frames:
+            otio_markers.append(
+                {
+                    "OTIO_SCHEMA": "Marker.2",
+                    "name": f"Beat {idx}",
+                    "color": "BLUE",
+                    "comment": f"Transient {beat_sec:.3f}s",
+                    "marked_range": _trange(marker_frame, 1, rate),
+                    "metadata": {},
+                }
+            )
+
+    audio_type = "Stereo" if int(channel_count) >= 2 else "Mono"
+    return {
+        "OTIO_SCHEMA": "Timeline.1",
+        "name": f"{slug}_davinci_timeline",
+        "global_start_time": _rtime(0, rate),
+        "metadata": {
+            "Resolve_OTIO": {
+                "Resolve OTIO Meta Version": "1.0",
+            }
+        },
+        "tracks": {
+            "OTIO_SCHEMA": "Stack.1",
+            "name": "tracks",
+            "source_range": None,
+            "effects": [],
+            "markers": otio_markers,
+            "enabled": True,
+            "metadata": {},
+            "children": [
+                {
+                    "OTIO_SCHEMA": "Track.1",
+                    "name": "Video 1",
+                    "kind": "Video",
+                    "source_range": None,
+                    "effects": [],
+                    "markers": [],
+                    "enabled": True,
+                    "metadata": {},
+                    "children": video_clips,
+                },
+                {
+                    "OTIO_SCHEMA": "Track.1",
+                    "name": "Audio 1",
+                    "kind": "Audio",
+                    "source_range": None,
+                    "effects": [],
+                    "markers": [],
+                    "enabled": True,
+                    "metadata": {
+                        "Resolve_OTIO": {
+                            "Audio Type": audio_type,
+                        }
+                    },
+                    "children": [audio_clip],
+                },
+            ],
+        },
+    }
+
+
+def write_davinci_otio(
+    output_path: str | Path,
+    slug: str,
+    video_entries: Sequence[tuple[Path, dict, int]],
+    audio_wav: Path,
+    beats: Sequence[float],
+    total_frames: int,
+    fps: int,
+    sample_rate: int,
+    channel_count: int,
+) -> Path:
+    """Atomically write an OpenTimelineIO (.otio) timeline for DaVinci Resolve v18.5+."""
+    payload = build_davinci_otio_timeline(
+        slug=slug,
+        video_entries=video_entries,
+        audio_wav=audio_wav,
+        beats=beats,
+        total_frames=total_frames,
+        fps=fps,
+        sample_rate=sample_rate,
+        channel_count=channel_count,
+    )
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    return write_text_atomic(output_path, serialized, encoding="utf-8")
 
 
 def _frame_distribution_by_duration(
@@ -1160,52 +1400,45 @@ def run_step_4_generate_davinci_xml(
             f"{'muted' if video_meta['has_audio'] else 'none'}."
         )
 
-    audio_track = ET.SubElement(media, "audio")
-    ET.SubElement(audio_track, "numOutputChannels").text = str(channel_count)
-    audio_format = ET.SubElement(audio_track, "format")
-    audio_sample_chars = ET.SubElement(audio_format, "samplecharacteristics")
-    ET.SubElement(audio_sample_chars, "depth").text = str(audio_depth)
-    ET.SubElement(audio_sample_chars, "samplerate").text = str(sample_rate)
-    ET.SubElement(audio_sample_chars, "channelcount").text = str(channel_count)
-    audio_track_node = ET.SubElement(audio_track, "track")
-    ET.SubElement(audio_track_node, "enabled").text = "TRUE"
-    ET.SubElement(audio_track_node, "locked").text = "FALSE"
-    ET.SubElement(audio_track_node, "outputchannelindex").text = "1"
-    audio_clip_item = ET.SubElement(audio_track_node, "clipitem", {"id": "master-audio"})
-    ET.SubElement(audio_clip_item, "name").text = audio_wav.name
-    ET.SubElement(audio_clip_item, "enabled").text = "TRUE"
-    ET.SubElement(audio_clip_item, "duration").text = str(total_frames)
-    _append_rate(audio_clip_item, fps)
-    ET.SubElement(audio_clip_item, "in").text = "0"
-    ET.SubElement(audio_clip_item, "out").text = str(total_frames)
-    ET.SubElement(audio_clip_item, "start").text = "0"
-    ET.SubElement(audio_clip_item, "end").text = str(total_frames)
-
-    audio_file_node = ET.SubElement(audio_clip_item, "file", {"id": "file-master-audio"})
-    ET.SubElement(audio_file_node, "name").text = audio_wav.name
-    ET.SubElement(audio_file_node, "pathurl").text = _file_path_url(audio_wav)
-    _append_rate(audio_file_node, fps)
-    ET.SubElement(audio_file_node, "duration").text = str(total_frames)
-    audio_media = ET.SubElement(audio_file_node, "media")
-    audio_container = ET.SubElement(audio_media, "audio")
-    sample_chars = ET.SubElement(audio_container, "samplecharacteristics")
-    ET.SubElement(sample_chars, "depth").text = str(audio_depth)
-    ET.SubElement(sample_chars, "samplerate").text = str(sample_rate)
-    ET.SubElement(sample_chars, "channelcount").text = str(channel_count)
-    source_track = ET.SubElement(audio_clip_item, "sourcetrack")
-    ET.SubElement(source_track, "mediatype").text = "audio"
-    ET.SubElement(source_track, "trackindex").text = "1"
+    _append_master_audio_tracks(
+        media,
+        audio_wav=audio_wav,
+        total_frames=total_frames,
+        fps=fps,
+        sample_rate=sample_rate,
+        channel_count=channel_count,
+        audio_depth=audio_depth,
+    )
 
     xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
     xml_content = xml_bytes.decode("utf-8")
     ET.fromstring(xml_content)
 
     timeline_xml = output_dir / f"{slug}_davinci_timeline.xml"
+    timeline_otio = output_dir / f"{slug}{OTIO_TIMELINE_SUFFIX}"
+    otio_video_entries = [
+        (v_file, video_meta, frame_alloc[idx])
+        for idx, (v_file, video_meta) in enumerate(zip(video_files, video_metadata))
+        if frame_alloc[idx] > 0
+    ]
     if dry_run:
+        print(f"[DRY-RUN] Would write {timeline_otio}")
         print(f"[DRY-RUN] Would write {timeline_xml}")
         return timeline_xml
+    write_davinci_otio(
+        timeline_otio,
+        slug=slug,
+        video_entries=otio_video_entries,
+        audio_wav=audio_wav,
+        beats=beats,
+        total_frames=total_frames,
+        fps=fps,
+        sample_rate=sample_rate,
+        channel_count=channel_count,
+    )
     write_text_atomic(timeline_xml, xml_content, encoding="utf-8")
-    print(f"[SUCCESS] Timeline XML successfully written to: {timeline_xml.name}")
+    print(f"[SUCCESS] Timeline OTIO (Resolve v18.5+ Stereo + Ruler Markers): {timeline_otio.name}")
+    print(f"[SUCCESS] Timeline XML (FCP 7 v5 fallback): {timeline_xml.name}")
     return timeline_xml
 
 
@@ -1459,9 +1692,11 @@ def execute_pipeline(
         beats_file = output_path / f"{slug}_thebeats.txt"
         marker_count = sum(bool(line.strip()) for line in beats_file.read_text(encoding="utf-8").splitlines())
         store.finish_run(run_id, "completed", marker_count=marker_count)
+        otio_path = output_path / f"{slug}{OTIO_TIMELINE_SUFFIX}"
         print(f"[SUCCESS] COMPLETE PIPELINE FINISHED FOR: {slug}")
         print(f"[SUCCESS] Run {run_id} recorded; recovery data is in rollback/{run_id}.")
-        print(f"Target XML: {xml_path}")
+        print(f"Target OTIO (Recommended for Resolve v18.5+): {otio_path}")
+        print(f"Target XML (Legacy FCP 7 fallback): {xml_path}")
         return xml_path
     except Exception as error:
         store.finish_run(run_id, "failed", error=str(error))
@@ -1517,11 +1752,16 @@ def verify_pipeline_outputs(
             media_type = "image" if image_only else "sequenced shot clips"
             raise FileNotFoundError(f"No {media_type} media found in {renders_path}")
 
-    from hms_v31_patcher import verify_davinci_xml
+    from hms_v31_patcher import verify_davinci_otio, verify_davinci_xml
 
     xml_path = output_dir / f"{slug}_davinci_timeline.xml"
     if not verify_davinci_xml(str(xml_path)):
         raise RuntimeError(f"Timeline verification failed: {xml_path}")
+
+    otio_path = output_dir / f"{slug}{OTIO_TIMELINE_SUFFIX}"
+    if otio_path.is_file():
+        if not verify_davinci_otio(str(otio_path)):
+            raise RuntimeError(f"OTIO timeline verification failed: {otio_path}")
 
     hook_lines = [
         line.strip()
@@ -1601,7 +1841,7 @@ class HMSMasterGUI(tk.Tk):
         self._audio_selection_generation = 0
         self._bpm_estimation_pending = False
         self._pipeline_running = False
-        self.title("HMS v3.18 - 337 West Productions")
+        self.title("HMS v3.19 - 337 West Productions")
         self.geometry("960x740")
         self.minsize(800, 580)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1626,7 +1866,7 @@ class HMSMasterGUI(tk.Tk):
             sys.stdout = SafeLogRedirector(self.console_text, sys.__stdout__)
             sys.stderr = SafeLogRedirector(self.console_text, sys.__stderr__)
 
-        print("[INFO] HMS v3.18 Hook Video Console ready (24.0 fps | 1080p | 40.000s timeline standard).")
+        print("[INFO] HMS v3.19 Hook Video Console ready (24.0 fps | OTIO + FCP 7 XML | 24-bit PCM).")
 
     def _setup_styles(self):
         style = ttk.Style(self)
@@ -1636,7 +1876,7 @@ class HMSMasterGUI(tk.Tk):
         style.configure("Header.TLabel", font=("Consolas", 12, "bold"), foreground=self.accent_color)
 
     def _create_widgets(self):
-        header = ttk.Label(self, text="HMS v3.18 :: HOOK VIDEO CONSOLE", style="Header.TLabel")
+        header = ttk.Label(self, text="HMS v3.19 :: HOOK VIDEO CONSOLE", style="Header.TLabel")
         header.pack(pady=(12, 6))
 
         param_frame = tk.LabelFrame(self, text=" Project Configuration ", bg=self.bg_color, fg=self.accent_color, font=("Consolas", 10, "bold"))
@@ -2116,7 +2356,12 @@ class HMSMasterGUI(tk.Tk):
                 hook_start_s=hook_start_s,
             )
             if xml_path:
-                print("Ready for DaVinci Resolve import (Ctrl + Shift + I).")
+                otio_hint = Path(xml_path).with_suffix(".otio").name
+                print(
+                    f"Ready for DaVinci Resolve import (Ctrl + Shift + I): "
+                    f"import {otio_hint} for native 2.0 Stereo A1 + ruler markers "
+                    f"(or {Path(xml_path).name} for legacy FCP 7 XML)."
+                )
                 if subtitle_path:
                     print(
                         "Import the generated _subtitles.srt as a separate subtitle "
@@ -2365,9 +2610,9 @@ class HMSMasterGUI(tk.Tk):
 
 
 def run_selftest() -> bool:
-    """Run isolated self-tests for HMS core pipeline steps, clamping, and XML output."""
+    """Run isolated self-tests for HMS core pipeline steps, clamping, and XML/OTIO output."""
     from unittest.mock import patch
-    from hms_v31_patcher import verify_davinci_xml
+    from hms_v31_patcher import verify_davinci_otio, verify_davinci_xml
 
     try:
         assert derive_slug_from_audio("C:\\audio\\Project_Master.wav") == "project"
@@ -2479,6 +2724,8 @@ def run_selftest() -> bool:
             assert clip_el.findtext("out") == "96"
             assert clip_el.findtext("./file/duration") == "240"
             assert verify_davinci_xml(str(xml_path)) is True
+            otio_path = out_dir / f"demo{OTIO_TIMELINE_SUFFIX}"
+            assert otio_path.is_file() and verify_davinci_otio(str(otio_path)) is True
 
         print("[SELFTEST] hms_master_gui: PASS")
         return True

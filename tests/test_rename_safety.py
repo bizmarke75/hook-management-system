@@ -666,6 +666,11 @@ class ShotRenameSafetyTests(unittest.TestCase):
         )
         audio_tracks = root.findall("./sequence/media/audio/track")
         self.assertEqual(len(audio_tracks), 1)
+        self.assertIsNone(audio_tracks[0].find("outputchannelindex"))
+        self.assertEqual(
+            audio_tracks[0].findtext("./clipitem/file/media/audio/channelcount"),
+            "2",
+        )
         video_clip = root.find("./sequence/media/video/track/clipitem")
         self.assertIsNotNone(video_clip)
         self.assertIsNotNone(video_clip.find("./file/media/audio"))
@@ -1829,6 +1834,162 @@ class WebDawGuiTests(unittest.TestCase):
             self.assertTrue(empty_res["ok"] and empty_res["clip_count"] == 0)
         finally:
             bridge.close()
+
+    def test_davinci_xml_emits_linked_stereo_pair_for_stereo_wav_and_mono_for_mono_wav(self):
+        from xml.etree import ElementTree as ET
+        from hms_master_gui import run_step_4_generate_davinci_xml
+        from hms_safety import MASTER_AUDIO_SUFFIX
+        from hms_v31_patcher import verify_davinci_xml
+
+        renders = self.root / "renders"
+        output = self.root / "output"
+        renders.mkdir()
+        output.mkdir()
+        clip = renders / "shot1.mp4"
+        clip.write_bytes(b"video")
+        (output / "stereo_track_thebeats.txt").write_text("0.500\n", encoding="utf-8")
+        (output / f"stereo_track{MASTER_AUDIO_SUFFIX}").write_bytes(b"wav")
+        (output / "mono_track_thebeats.txt").write_text("0.500\n", encoding="utf-8")
+        (output / f"mono_track{MASTER_AUDIO_SUFFIX}").write_bytes(b"wav")
+
+        video_meta = {
+            "has_video": True,
+            "has_audio": False,
+            "duration": 10.0,
+            "width": 1920,
+            "height": 1080,
+            "fps": "24/1",
+            "samplerate": 48000,
+            "channels": 2,
+            "depth": 24,
+        }
+
+        with patch(
+            "hms_master_gui.probe_media",
+            side_effect=[
+                {"has_audio": True, "duration": 10.0, "samplerate": 48000, "channels": 2, "depth": 24},
+                video_meta,
+            ],
+        ):
+            stereo_xml = run_step_4_generate_davinci_xml(
+                "stereo_track",
+                str(renders),
+                fps=24,
+                total_duration=10.0,
+                output_dir=output,
+                selected_files=[clip],
+            )
+        stereo_root = ET.parse(stereo_xml).getroot()
+        stereo_tracks = stereo_root.findall("./sequence/media/audio/track")
+        self.assertEqual(len(stereo_tracks), 1)
+        self.assertIsNone(stereo_tracks[0].find("outputchannelindex"))
+        self.assertEqual(stereo_tracks[0].findtext("./clipitem/file/media/audio/channelcount"), "2")
+        self.assertEqual(stereo_tracks[0].findtext("./clipitem/sourcetrack/trackindex"), "1")
+        self.assertTrue(verify_davinci_xml(str(stereo_xml)))
+
+        # Adding <outputchannelindex>1</outputchannelindex> to a 2-channel master track must fail.
+        broken_xml = output / "broken_stereo.xml"
+        ET.SubElement(stereo_tracks[0], "outputchannelindex").text = "1"
+        broken_xml.write_bytes(ET.tostring(stereo_root, encoding="utf-8", xml_declaration=True))
+        self.assertFalse(verify_davinci_xml(str(broken_xml)))
+
+        # Mono WAV must emit a single 1.0 mono track with outputchannelindex=1.
+        with patch(
+            "hms_master_gui.probe_media",
+            side_effect=[
+                {"has_audio": True, "duration": 10.0, "samplerate": 48000, "channels": 1, "depth": 24},
+                video_meta,
+            ],
+        ):
+            mono_xml = run_step_4_generate_davinci_xml(
+                "mono_track",
+                str(renders),
+                fps=24,
+                total_duration=10.0,
+                output_dir=output,
+                selected_files=[clip],
+            )
+        mono_root = ET.parse(mono_xml).getroot()
+        mono_tracks = mono_root.findall("./sequence/media/audio/track")
+        self.assertEqual(len(mono_tracks), 1)
+        self.assertEqual(mono_tracks[0].findtext("outputchannelindex"), "1")
+        self.assertEqual(mono_tracks[0].findtext("./clipitem/file/media/audio/channelcount"), "1")
+        self.assertTrue(verify_davinci_xml(str(mono_xml)))
+
+        # Verify generated OpenTimelineIO (.otio) for both stereo and mono tracks.
+        import json
+        from hms_safety import OTIO_TIMELINE_SUFFIX
+        from hms_v31_patcher import verify_davinci_otio
+
+        stereo_otio = output / f"stereo_track{OTIO_TIMELINE_SUFFIX}"
+        mono_otio = output / f"mono_track{OTIO_TIMELINE_SUFFIX}"
+        self.assertTrue(stereo_otio.is_file() and mono_otio.is_file())
+        self.assertTrue(verify_davinci_otio(str(stereo_otio)))
+        self.assertTrue(verify_davinci_otio(str(mono_otio)))
+
+        stereo_data = json.loads(stereo_otio.read_text(encoding="utf-8"))
+        self.assertEqual(stereo_data["OTIO_SCHEMA"], "Timeline.1")
+        self.assertEqual(
+            stereo_data["tracks"]["children"][1]["metadata"]["Resolve_OTIO"]["Audio Type"],
+            "Stereo",
+        )
+        self.assertEqual(len(stereo_data["tracks"]["markers"]), 1)
+        self.assertEqual(stereo_data["tracks"]["markers"][0]["color"], "BLUE")
+
+        mono_data = json.loads(mono_otio.read_text(encoding="utf-8"))
+        self.assertEqual(
+            mono_data["tracks"]["children"][1]["metadata"]["Resolve_OTIO"]["Audio Type"],
+            "Mono",
+        )
+
+        # Out-of-bounds OTIO marker must fail verify_davinci_otio.
+        bad_otio = output / "bad_marker.otio"
+        stereo_data["tracks"]["markers"][0]["marked_range"]["start_time"]["value"] = 9999.0
+        bad_otio.write_text(json.dumps(stereo_data), encoding="utf-8")
+        self.assertFalse(verify_davinci_otio(str(bad_otio)))
+
+    def test_rollback_restores_preexisting_otio_timeline_and_verify_supports_legacy_xml_only(self):
+        from hms_master_gui import verify_pipeline_outputs
+        from hms_safety import MASTER_AUDIO_SUFFIX, OTIO_TIMELINE_SUFFIX, RollbackStore
+
+        renders = self.root / "renders"
+        output = self.root / "output"
+        renders.mkdir()
+        output.mkdir()
+        (renders / "shot1.mp4").write_bytes(b"video")
+        otio_file = output / f"track{OTIO_TIMELINE_SUFFIX}"
+        otio_file.write_text('{"OTIO_SCHEMA": "Timeline.1", "marker": "old"}\n', encoding="utf-8")
+
+        store = RollbackStore(root_dir=self.root)
+        run_id = store.begin_run("track", str(self.root / "master.wav"), str(renders), output)
+        otio_file.write_text('{"OTIO_SCHEMA": "Timeline.1", "marker": "new"}\n', encoding="utf-8")
+        store.finish_run(run_id, "completed", marker_count=1)
+
+        store.restore_run(run_id)
+        self.assertIn('"old"', otio_file.read_text(encoding="utf-8"))
+
+        # Legacy XML-only output (no .otio) still verifies cleanly.
+        otio_file.unlink()
+        (output / "track_hooktimestamp.txt").write_text("0.000\n10.000\n10.000\n", encoding="utf-8")
+        (output / "track_thebeats.txt").write_text("0.500\n", encoding="utf-8")
+        (output / f"track{MASTER_AUDIO_SUFFIX}").write_bytes(b"wav-bytes")
+        (output / "track_davinci_timeline.xml").write_text(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<xmeml version="5"><sequence id="s1"><duration>240</duration>'
+            "<rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate>"
+            '<media><video><track><clipitem id="v1"><name>shot1.mp4</name>'
+            "<start>0</start><end>240</end>"
+            '<file id="f1"><media><video><samplecharacteristics>'
+            "<width>1920</width><height>1080</height>"
+            "<rate><timebase>24</timebase></rate></samplecharacteristics></video></media></file>"
+            "<link><linkclipref>v1</linkclipref><mediatype>video</mediatype></link>"
+            "</clipitem></track></video>"
+            '<audio><track><clipitem id="a1"><name>track_master_trimmed.wav</name>'
+            "<duration>240</duration></clipitem></track></audio></media>"
+            "</sequence></xmeml>",
+            encoding="utf-8",
+        )
+        self.assertTrue(verify_pipeline_outputs("track", str(renders), 10.0, output))
 
 
 if __name__ == "__main__":
